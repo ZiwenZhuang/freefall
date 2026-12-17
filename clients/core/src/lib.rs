@@ -7,7 +7,10 @@
 //! backends behind the traits in [`backend`].
 
 pub mod backend;
+pub mod driver;
 pub mod fakes;
+pub mod frame_gate;
+pub mod keys;
 pub mod lines;
 pub mod media;
 pub mod plan;

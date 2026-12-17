@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -10,14 +10,15 @@
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
+use crate::driver::{Driver, DriverConfig, DriverEvent};
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{Client, ClientConfig};
-use crate::transport::WsTransport;
+use crate::protocol::{DEFAULT_BRAIN_URL, Mode};
+use crate::safety::ConfirmPolicy;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -30,14 +31,23 @@ pub struct Args {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { brain: DEFAULT_BRAIN_URL.into(), text: None, mode: Mode::DryRun, private: None, fake: false, seconds: 30 };
+    let mut a = Args {
+        brain: DEFAULT_BRAIN_URL.into(),
+        text: None,
+        mode: Mode::DryRun,
+        private: None,
+        fake: false,
+        seconds: 30,
+    };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--brain" => a.brain = value()?,
             "--text" => a.text = Some(value()?),
-            "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background or drive")?,
+            "--mode" => {
+                a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, drive or guide")?;
+            }
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
@@ -51,7 +61,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background] [--private NAME] [--seconds N]";
+pub const USAGE: &str =
+    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding { pid: 4242, start_time: 1 };
@@ -90,39 +101,78 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     }
 }
 
-/// Connect, send one request, answer the brain until the task ends or time is up.
+/// Connect via [`Driver`], send one request, answer the brain until the task ends or time is up.
 pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String>, String> {
-    let mut cfg = ClientConfig::new(client_name);
+    let mut cfg = DriverConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.confirm_via_events = false;
+    cfg.confirm_policy = ConfirmPolicy::Deny;
+    cfg.speak_live = false;
     if let Some(name) = &a.private {
         cfg.scope = CaptureScope::Private { display: 1, binding: FAKE_TARGET, name: name.clone() };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
-    let mut c = Client::new(cfg, t, backends);
-    let created = c.start(Duration::from_secs(5))?;
-    let mut out = vec![format!("session {} with {}", created.session, created.brain)];
-    c.capture_once()?;
-    if let Some(text) = &a.text {
-        c.send_text(text)?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(a.seconds);
-    let mut last_frame = Instant::now();
+    let (handle, rx) = Driver::spawn(cfg, &a.brain, backends)?;
+
+    let mut out = Vec::new();
+    let mut results = Vec::new();
+    let mut said = Vec::new();
+    let mut connected = false;
     let mut ended = a.text.is_none();
-    while Instant::now() < deadline && !ended {
-        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(200))?
-            && matches!(t.state.as_str(), "done" | "stopped")
-        {
-            ended = true;
-        }
-        if last_frame.elapsed() >= Duration::from_secs(1) {
-            c.capture_once()?;
-            last_frame = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(a.seconds);
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            Ok(DriverEvent::Connected(c)) => {
+                connected = true;
+                out.push(format!("session {} with {}", c.session, c.brain));
+                if let Some(text) = &a.text {
+                    handle.send_text(text)?;
+                } else {
+                    break;
+                }
+            }
+            Ok(DriverEvent::Disconnected(why)) => {
+                handle.close();
+                if !connected {
+                    return Err(why);
+                }
+                if !ended {
+                    return Err(why);
+                }
+                break;
+            }
+            Ok(DriverEvent::CommandDone { result, .. }) => {
+                results.push(result);
+            }
+            Ok(DriverEvent::Say(s)) => {
+                said.push(s);
+            }
+            Ok(DriverEvent::TaskUpdated(t)) => {
+                if matches!(t.state.as_str(), "done" | "stopped") {
+                    ended = true;
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if !connected {
+                    return Err("driver disconnected before session.created".into());
+                }
+                break;
+            }
         }
     }
-    for r in &c.results {
+
+    handle.close();
+    if !connected {
+        return Err("no session.created from the brain".into());
+    }
+    for r in &results {
         out.push(format!("{} ok={} {}", r.cmd_id, r.ok, r.error.clone().unwrap_or_default()));
     }
-    out.extend(c.said.iter().map(|s| format!("say: {s}")));
+    out.extend(said.iter().map(|s| format!("say: {s}")));
     if !ended {
         out.push("timed out before the task ended".into());
     }
@@ -141,9 +191,13 @@ mod tests {
     fn dry_run_is_the_default_and_drive_is_refused() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!((a.mode, a.fake, a.brain.as_str()), (Mode::DryRun, true, DEFAULT_BRAIN_URL));
+        assert_eq!(parse_args(&s(&["--mode", "guide"])).unwrap().mode, Mode::Guide);
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
-        assert_eq!(parse_args(&s(&["--mode", "background", "--private", "FixtureApp"])).unwrap().private.as_deref(), Some("FixtureApp"));
+        assert_eq!(
+            parse_args(&s(&["--mode", "background", "--private", "FixtureApp"])).unwrap().private.as_deref(),
+            Some("FixtureApp")
+        );
     }
 }

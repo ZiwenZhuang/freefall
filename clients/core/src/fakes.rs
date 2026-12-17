@@ -1,15 +1,14 @@
 //! Fake OS backends: a fixture frame, a scripted accessibility tree, an input
 //! recorder. They run on any OS and never touch the real screen, pointer or
-//! keyboard, so the whole client is testable on a Mac.
+//! keyboard, so the whole client is testable on a Mac or headless Linux.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, DisplayInfo, Mode, Point};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -20,7 +19,10 @@ pub struct FakeCapture {
     pub windows: Vec<WindowInfo>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
-    pub grabs: Rc<RefCell<u32>>,
+    pub grabs: Arc<Mutex<u32>>,
+    pub luma_grid: Arc<Mutex<Option<Vec<u8>>>>,
+    pub pointer: Arc<Mutex<Option<Point>>>,
+    pub frontmost: Arc<Mutex<Option<(TargetBinding, String)>>>,
 }
 
 impl FakeCapture {
@@ -29,7 +31,10 @@ impl FakeCapture {
             display: DisplayInfo { id: 1, width_pt: 1280.0, height_pt: 800.0, scale: 1.0, origin: [0.0, 0.0] },
             windows: Vec::new(),
             owner: None,
-            grabs: Rc::new(RefCell::new(0)),
+            grabs: Arc::new(Mutex::new(0)),
+            luma_grid: Arc::new(Mutex::new(None)),
+            pointer: Arc::new(Mutex::new(None)),
+            frontmost: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -56,29 +61,38 @@ impl Capture for FakeCapture {
         self.windows.clone()
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        *self.grabs.borrow_mut() += 1;
+        *self.grabs.lock().unwrap() += 1;
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
         Ok(Frame { jpeg: FIXTURE_JPEG.to_vec(), width: FIXTURE_SIZE[0], height: FIXTURE_SIZE[1], owner })
     }
+    fn last_luma_grid(&self) -> Option<Vec<u8>> {
+        self.luma_grid.lock().unwrap().clone()
+    }
+    fn pointer(&self) -> Option<Point> {
+        *self.pointer.lock().unwrap()
+    }
+    fn frontmost(&self) -> Option<(TargetBinding, String)> {
+        self.frontmost.lock().unwrap().clone()
+    }
 }
 
 #[derive(Default)]
 pub struct FakeAccessibility {
-    pub tree: Rc<RefCell<Vec<AxNode>>>,
-    pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
-    pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub tree: Arc<Mutex<Vec<AxNode>>>,
+    pub acted: Arc<Mutex<Vec<(String, AxAction)>>>,
+    pub reads: Arc<Mutex<Vec<TargetBinding>>>,
 }
 
 impl Accessibility for FakeAccessibility {
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        self.reads.borrow_mut().push(target);
-        Ok(self.tree.borrow().clone())
+        self.reads.lock().unwrap().push(target);
+        Ok(self.tree.lock().unwrap().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
-        self.acted.borrow_mut().push((name, action.clone()));
+        self.acted.lock().unwrap().push((name, action.clone()));
         Ok(match action {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
@@ -89,7 +103,7 @@ impl Accessibility for FakeAccessibility {
 
 #[derive(Default)]
 pub struct FakeInput {
-    pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
+    pub posted: Arc<Mutex<Vec<(Mode, PlannedEvent)>>>,
 }
 
 impl Input for FakeInput {
@@ -98,30 +112,35 @@ impl Input for FakeInput {
     }
     fn post(&mut self, events: &[PlannedEvent], mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String> {
         assert_ne!(mode, Mode::DryRun, "dry-run must never reach an input backend");
-        self.posted.borrow_mut().extend(events.iter().cloned().map(|e| (mode, e)));
+        assert_ne!(mode, Mode::Guide, "guide mode must never reach an input backend");
+        self.posted.lock().unwrap().extend(events.iter().cloned().map(|e| (mode, e)));
         Ok(if mode == Mode::Background && target.is_some() { "pid-events" } else { "hid-events" })
     }
 }
 
 #[derive(Default, Clone)]
 pub struct FakeProbe {
-    pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub alive: Arc<Mutex<HashMap<u32, u64>>>,
 }
 
 impl ProcessProbe for FakeProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
-        self.alive.borrow().get(&pid).copied()
+        self.alive.lock().unwrap().get(&pid).copied()
     }
 }
 
-/// Handles to inspect the fakes after they are boxed into `Backends`.
+/// Thread-safe handles to inspect the fakes after they are boxed into `Backends`.
+#[derive(Clone)]
 pub struct FakeHandles {
-    pub grabs: Rc<RefCell<u32>>,
-    pub tree: Rc<RefCell<Vec<AxNode>>>,
-    pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
-    pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
-    pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
-    pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub grabs: Arc<Mutex<u32>>,
+    pub luma_grid: Arc<Mutex<Option<Vec<u8>>>>,
+    pub pointer: Arc<Mutex<Option<Point>>>,
+    pub frontmost: Arc<Mutex<Option<(TargetBinding, String)>>>,
+    pub tree: Arc<Mutex<Vec<AxNode>>>,
+    pub acted: Arc<Mutex<Vec<(String, AxAction)>>>,
+    pub ax_reads: Arc<Mutex<Vec<TargetBinding>>>,
+    pub posted: Arc<Mutex<Vec<(Mode, PlannedEvent)>>>,
+    pub alive: Arc<Mutex<HashMap<u32, u64>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -132,12 +151,15 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     if let Some(t) = target {
         capture.owner = Some(t);
         capture.windows.push(WindowInfo { owner: t, rect: [100.0, 100.0, 800.0, 500.0], on_screen: true });
-        probe.alive.borrow_mut().insert(t.pid, t.start_time);
+        probe.alive.lock().unwrap().insert(t.pid, t.start_time);
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
+        luma_grid: capture.luma_grid.clone(),
+        pointer: capture.pointer.clone(),
+        frontmost: capture.frontmost.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),

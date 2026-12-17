@@ -232,6 +232,45 @@ pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope
     }
 }
 
+/// `client.state.frontmost_app` when the caller also knows the frontmost app's name:
+/// in Private mode only the bound target's name (never another app's); on the whole
+/// screen, whichever app is in front (mirrors Swift `ClientSession.reportedFrontmost`).
+pub fn frontmost_name_for_wire(frontmost: Option<(TargetBinding, &str)>, scope: &CaptureScope) -> Option<String> {
+    match scope {
+        CaptureScope::Private { binding, name, .. } => {
+            frontmost.and_then(|(b, _)| (b == *binding).then(|| name.clone()))
+        }
+        CaptureScope::FullScreen { .. } => frontmost.map(|(_, n)| n.to_string()),
+    }
+}
+
+/// Convert `target`'s on-screen window rects (global points) into frame-pixel `[x, y, w, h]`
+/// rects for `ax.result.windows`.
+pub fn window_rects_in_frame(
+    windows: &[WindowInfo],
+    target: TargetBinding,
+    region: [f64; 4],
+    frame: [u32; 2],
+) -> Vec<[i64; 4]> {
+    if region[2] <= 0.0 || region[3] <= 0.0 || frame[0] == 0 || frame[1] == 0 {
+        return Vec::new();
+    }
+    let sx = frame[0] as f64 / region[2];
+    let sy = frame[1] as f64 / region[3];
+    windows
+        .iter()
+        .filter(|w| w.owner == target && w.on_screen && w.rect[2] > 0.0 && w.rect[3] > 0.0)
+        .filter_map(|w| intersect(w.rect, region))
+        .map(|r| {
+            let x = ((r[0] - region[0]) * sx).round() as i64;
+            let y = ((r[1] - region[1]) * sy).round() as i64;
+            let w = (r[2] * sx).round().max(1.0) as i64;
+            let h = (r[3] * sy).round().max(1.0) as i64;
+            [x, y, w, h]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

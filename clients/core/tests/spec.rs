@@ -52,12 +52,10 @@ fn same_events_media_header_and_modes() {
     assert_eq!(b2c, events(&s, "brain-to-client"));
     assert_eq!(s["x-media"]["header_bytes"], json!(HEADER_BYTES));
     assert_eq!(s["x-default-mode"], json!(Mode::default().as_str()));
-    // The client may support a subset of the brain's modes (guide: not yet).
     let spec_modes = s["x-modes"].as_array().unwrap();
-    for m in [Mode::DryRun, Mode::Background, Mode::Drive] {
+    for m in [Mode::DryRun, Mode::Background, Mode::Drive, Mode::Guide] {
         assert!(spec_modes.contains(&json!(m.as_str())), "{} missing from x-modes", m.as_str());
     }
-    assert!(spec_modes.contains(&json!("guide")));
     assert_eq!(s["x-endpoint"]["default_url"], json!(DEFAULT_BRAIN_URL));
     for cap in CAPABILITIES {
         assert!(s["x-capabilities"].as_array().unwrap().contains(&json!(cap)));
@@ -77,7 +75,9 @@ fn client_payloads_fit_the_spec() {
         input_backend: "uia".into(),
         target_app: Some("FixtureApp".into()),
         capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-        drive_consent: None,
+        drive_consent: Some(false),
+        capture: Some(CaptureMode::App),
+        confirmations: Some(false),
     });
     keys_fit(&s, "FrameMeta", &FrameMeta { seq: 1, width: 2, height: 3, display: 1, scale: 1.0, changed_rect: Some(vec![]), region: Some([0.0; 4]), windows: Some(1) });
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
@@ -90,7 +90,10 @@ fn client_payloads_fit_the_spec() {
     let (els, _) = element_table(&[node], me, [10, 10]);
     keys_fit(&s, "AXElement", &els[0]);
     keys_fit(&s, "AXElements", &AxElements { table: "t1".into(), frame_seq: 1, frame: [10, 10], elements: Some(els.clone()), truncated: Some(true), unchanged: None });
-    keys_fit(&s, "AXResult", &AxResult { query_id: "q".into(), app: None, elements: els, frame: Some([10, 10]) });
+    keys_fit(&s, "AXResult", &AxResult { query_id: "q".into(), app: None, elements: els, windows: Some(vec![[0, 0, 10, 10]]), frame: Some([10, 10]) });
+    keys_fit(&s, "LiveStart", &LiveStart { provider: Some("gemini-live:gemini-4-live".into()) });
+    keys_fit(&s, "TaskAction", &TaskAction { task_id: json!(1) });
+    keys_fit(&s, "Empty", &InputAudioEnd { pointer: None });
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));
     let _ = CaptureScope::FullScreen { display: 1 };
 }

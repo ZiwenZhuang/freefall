@@ -3,7 +3,7 @@
 
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, DisplayInfo, Mode, Point};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -26,6 +26,22 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+
+    /// Optional 256 x 160 luma grid of the last grabbed frame for [`crate::frame_gate::FrameGate`].
+    /// Backends that do not override this fall back to JPEG byte comparison in the driver.
+    fn last_luma_grid(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Optional current pointer location in global points (for `client.state` and `input.audio.end`).
+    fn pointer(&self) -> Option<Point> {
+        None
+    }
+
+    /// Optional frontmost application `(binding, name)` (for `client.state` and non-private `ax.query`).
+    fn frontmost(&self) -> Option<(TargetBinding, String)> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,10 +69,11 @@ pub trait Input {
     fn post(&mut self, events: &[PlannedEvent], mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String>;
 }
 
-/// Every OS seam a client needs, boxed so the session is OS-neutral.
+/// Every OS seam a client needs, boxed and `Send` so a session driver can own
+/// them on its worker thread.
 pub struct Backends {
-    pub capture: Box<dyn Capture>,
-    pub ax: Box<dyn Accessibility>,
-    pub input: Box<dyn Input>,
-    pub probe: Box<dyn ProcessProbe>,
+    pub capture: Box<dyn Capture + Send>,
+    pub ax: Box<dyn Accessibility + Send>,
+    pub input: Box<dyn Input + Send>,
+    pub probe: Box<dyn ProcessProbe + Send>,
 }

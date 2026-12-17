@@ -4,6 +4,9 @@
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
+//!
+//! For GUI apps that need continuous capture, non-blocking waits, interactive
+//! confirmations, and an event channel on a dedicated thread, use [`crate::driver::Driver`].
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -14,10 +17,10 @@ use serde_json::{Value, json};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
-use crate::plan::{self, Mapping};
+use crate::plan::{self, HeldState, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, FrameHistory, InputArbiter, PointerTolerance, UserEvent};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -27,7 +30,12 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub drive_consent: bool,
+    /// `confirmations` in `session.create` (default `true`).
+    pub confirmations: bool,
     pub confirm: ConfirmPolicy,
+    pub stale_ms: f64,
+    pub pointer_tolerance: PointerTolerance,
+    pub interrupt_on_user_input: Option<bool>,
 }
 
 impl ClientConfig {
@@ -37,13 +45,17 @@ impl ClientConfig {
             mode: Mode::DryRun,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
+            confirmations: true,
             confirm: ConfirmPolicy::Deny,
+            stale_ms: 1500.0,
+            pointer_tolerance: PointerTolerance::Standard,
+            interrupt_on_user_input: None,
         }
     }
 }
 
-const KEEP_FRAMES: usize = 16;
-const KEEP_TABLES: usize = 8;
+pub(crate) const KEEP_FRAMES: usize = 64;
+pub(crate) const KEEP_TABLES: usize = 8;
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
@@ -54,11 +66,13 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    history: FrameHistory,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
+    held: HeldState,
     in_flight: Vec<String>,
     stopped: bool,
     /// Local-only notes (never sent to the brain or a model).
@@ -71,6 +85,8 @@ pub struct Client<T: Transport> {
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let history = FrameHistory::new(cfg.stale_ms, KEEP_FRAMES);
+        let arbiter = InputArbiter::with_tolerance(cfg.pointer_tolerance.effective(cfg.mode));
         Client {
             cfg,
             t,
@@ -80,11 +96,13 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            history,
             guard,
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
-            arbiter: InputArbiter::new(),
+            arbiter,
+            held: HeldState::default(),
             in_flight: Vec::new(),
             stopped: false,
             log: Vec::new(),
@@ -118,23 +136,27 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode != Mode::DryRun {
             modes.push(self.cfg.mode);
         }
-        let target_app = match &self.cfg.scope {
-            CaptureScope::Private { name, .. } => Some(name.clone()),
-            CaptureScope::FullScreen { .. } => None,
+        let (target_app, capture_mode) = match &self.cfg.scope {
+            CaptureScope::Private { name, .. } => (Some(name.clone()), CaptureMode::App),
+            CaptureScope::FullScreen { .. } => (None, CaptureMode::Screen),
         };
-        let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
-        }
+        let capabilities: Vec<String> = CAPABILITIES.iter().map(|c| c.to_string()).collect();
+        let input_backend = if matches!(self.cfg.mode, Mode::DryRun | Mode::Guide) {
+            "none".to_string()
+        } else {
+            self.b.input.name().to_string()
+        };
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays: self.b.capture.displays(),
             modes,
             mode: self.cfg.mode,
-            input_backend: if self.cfg.mode == Mode::DryRun { "dry-run".into() } else { self.b.input.name().into() },
+            input_backend,
             target_app,
             capabilities,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            drive_consent: Some(self.cfg.drive_consent),
+            capture: Some(capture_mode),
+            confirmations: (!self.cfg.confirmations).then_some(false),
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -146,8 +168,43 @@ impl<T: Transport> Client<T> {
         Err("no session.created from the brain".into())
     }
 
+    pub fn resume_input(&mut self) {
+        self.stopped = false;
+        self.arbiter.kill.reset();
+    }
+
+    pub fn user_stop(&mut self) -> Result<(), String> {
+        self.stopped = true;
+        let released = self.release_all();
+        let ids = std::mem::take(&mut self.in_flight);
+        self.send(ev::INPUT_NACK, &InputNack { scope: NackScope::Escape, cmd_ids: ids, released })
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.resume_input();
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    pub fn send_audio(&mut self, pcm16_le: &[u8], seq: u32) -> Result<(), String> {
+        self.t.send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm16_le))
+    }
+
+    pub fn end_audio(&mut self, pointer: Option<Point>) -> Result<(), String> {
+        let p = pointer.map(|p| Point { x: p.x.round(), y: p.y.round() });
+        self.send(ev::INPUT_AUDIO_END, &InputAudioEnd { pointer: p })
+    }
+
+    pub fn start_live(&mut self, provider: Option<String>) -> Result<(), String> {
+        self.resume_input();
+        self.send(ev::LIVE_START, &LiveStart { provider })
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    pub fn task_action(&mut self, kind: &str, task_id: Value) -> Result<(), String> {
+        self.send(kind, &TaskAction { task_id })
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -173,8 +230,9 @@ impl<T: Transport> Client<T> {
         }
         self.seq += 1;
         let seq = self.seq;
+        let ts = self.now();
         let size = [frame.width, frame.height];
-        self.t.send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        self.t.send_binary(media::encode(MediaKind::ScreenFrame, ts, seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -187,6 +245,7 @@ impl<T: Transport> Client<T> {
             windows: plan.windows,
         };
         self.send(ev::FRAME_META, &meta)?;
+        self.history.record(seq, ts, None);
         self.frames.push_back((seq, Mapping { region: plan.region, frame: size }));
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
@@ -232,7 +291,7 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let text = match self.t.recv(timeout)? {
-            None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            None | Some(Incoming::Binary(_)) => return Ok(None),
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -248,8 +307,19 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                self.in_flight = c.cmds.iter().map(|c| c.cmd_id.clone()).collect();
-                let results: Vec<CommandResult> = c.cmds.iter().map(|c| self.execute(c)).collect();
+                let cmds: Vec<WireCommand> = c
+                    .cmds
+                    .iter()
+                    .cloned()
+                    .map(|mut w| {
+                        if w.frame_seq.is_none() {
+                            w.frame_seq = c.frame_seq;
+                        }
+                        w
+                    })
+                    .collect();
+                self.in_flight = cmds.iter().map(|c| c.cmd_id.clone()).collect();
+                let results: Vec<CommandResult> = cmds.iter().map(|c| self.execute(c)).collect();
                 self.in_flight.clear();
                 self.results.extend(results.iter().cloned());
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
@@ -260,21 +330,34 @@ impl<T: Transport> Client<T> {
                 self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id: r.confirm_id.clone(), approved })?;
             }
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
+                // Only within current capture scope: bound target in Private mode;
+                // frontmost app (if backend reports it) in FullScreen mode.
+                let mapping = self.frames.back().map(|(_, m)| *m);
+                let target_info = match &self.cfg.scope {
+                    CaptureScope::Private { binding, name, .. } => Some((*binding, name.clone())),
+                    CaptureScope::FullScreen { .. } => self.b.capture.frontmost(),
+                };
+                let (app, elements, windows, frame) = match (target_info, mapping) {
+                    (Some((target, name)), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        let (els, _) = privacy::element_table(&tree, target, m.frame);
+                        let wins = privacy::window_rects_in_frame(&self.b.capture.windows(), target, m.region, m.frame);
+                        (Some(name), els, (!wins.is_empty()).then_some(wins), Some(m.frame))
                     }
-                    _ => (Vec::new(), None),
+                    (Some((_, name)), None) => (Some(name), Vec::new(), None, None),
+                    _ => (None, Vec::new(), None, None),
                 };
-                let app = match &self.cfg.scope {
-                    CaptureScope::Private { name, .. } => Some(name.clone()),
-                    CaptureScope::FullScreen { .. } => None,
-                };
-                self.send(ev::AX_RESULT, &AxResult { query_id: q.query_id.clone(), app, elements, frame })?;
+                self.send(ev::AX_RESULT, &AxResult { query_id: q.query_id.clone(), app, elements, windows, frame })?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::SafetyStarted(_)
+            | BrainEvent::SafetyFinished(_)
+            | BrainEvent::InkDraw(_)
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::ClockReport(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -290,35 +373,60 @@ impl<T: Transport> Client<T> {
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
-            return Err("bad_command: stopped by the user".into());
+            return Err("mode_unavailable".into());
         }
-        let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        let effective_mode = if c.mode == Some(Mode::DryRun) { Mode::DryRun } else { self.cfg.mode };
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, self.binding().is_some())?;
+        let seq = c.frame_seq.or(c.seq);
+        let mapping = seq
+            .and_then(|s| self.frames.iter().find(|(fs, _)| *fs == s).map(|(_, m)| *m))
+            .or_else(|| if seq.is_none() { self.frames.back().map(|(_, m)| *m) } else { None });
+        let (w, h) = mapping.map(|m| (Some(m.frame[0] as i64), Some(m.frame[1] as i64))).unwrap_or((None, None));
+        let line = lines::parse_with_bounds(&c.line, w, h).map_err(|e| format!("bad_command: {e}"))?;
+        if effective_mode == Mode::Guide && !line.is_guide_safe() {
+            return Err(safety::GUIDE_REFUSAL.into());
+        }
+        if line.is_element() {
+            return self.run_element(c, &line, effective_mode);
+        }
+        if let Some(pt) = line.point()
+            && self.history.is_stale(seq, self.now(), Some(pt), 48)
+        {
+            return Err("stale_target".into());
+        }
+        if line.is_show() {
+            return Ok(json!({ "via": "overlay" }));
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
-        let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
-        if line.is_element() {
-            return self.run_element(c, &line);
+        if matches!(line, Line::Open { .. }) {
+            return if effective_mode == Mode::DryRun {
+                Ok(json!({ "via": "dry-run", "open": "app" }))
+            } else {
+                Err("open_not_supported".into())
+            };
         }
-        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let events = plan::plan(&line, &mapping)?;
-        if self.cfg.mode == Mode::DryRun {
-            let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
+        let target = self.binding();
+        if line.point().is_some() && mapping.is_none() {
+            return Err("no_frame_mapping".into());
+        }
+        let mut plan_held = self.held.clone();
+        let events = plan::plan_with_held(&line, mapping.as_ref(), &mut plan_held)?;
+        if effective_mode == Mode::DryRun {
+            self.held = plan_held;
+            let planned: Vec<String> = events.iter().take(12).map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        let via = self.b.input.post(&events, self.cfg.mode, target)?;
+        let via = self.b.input.post(&events, effective_mode, target)?;
+        self.held = plan_held;
         Ok(json!({ "via": via }))
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    fn run_element(&mut self, c: &WireCommand, line: &Line, effective_mode: Mode) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
-        let n = match line {
-            Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
-            _ => unreachable!(),
-        };
+        let n = line.element().ok_or("bad_command: not an element command")?;
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
@@ -338,6 +446,10 @@ impl<T: Transport> Client<T> {
                 && (e.h - el.h).abs() <= 1
         };
         let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
+        if matches!(line, Line::PointElement { .. }) {
+            return Ok(json!({ "via": "overlay", "element": read_back }));
+        }
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -347,8 +459,7 @@ impl<T: Transport> Client<T> {
         if current.enabled == Some(false) && action != AxAction::Focus {
             return Err("element_disabled".into());
         }
-        let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
-        if self.cfg.mode == Mode::DryRun {
+        if effective_mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",
@@ -360,10 +471,19 @@ impl<T: Transport> Client<T> {
         Ok(json!({ "via": via, "element": read_back }))
     }
 
+    fn release_all(&mut self) -> Vec<String> {
+        let (names, evs) = self.held.release_all();
+        if !evs.is_empty() && !matches!(self.cfg.mode, Mode::DryRun | Mode::Guide) {
+            let _ = self.b.input.post(&evs, self.cfg.mode, self.binding());
+        }
+        names
+    }
+
     /// Feed one user input event from the OS monitor. Esc twice stops the
-    /// session for good; other user input NACKs what is in flight.
+    /// session; other user input NACKs what is in flight.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let busy = !self.in_flight.is_empty();
+        let interrupts = safety::interrupts_on_input(self.cfg.mode, self.cfg.interrupt_on_user_input);
+        let busy = interrupts && (!self.in_flight.is_empty() || !self.held.is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -373,19 +493,20 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
-        let nack = InputNack { scope, cmd_ids: self.in_flight.clone(), released: Vec::new() };
+        let released = self.release_all();
+        let nack = InputNack { scope, cmd_ids: self.in_flight.clone(), released };
         self.send(ev::INPUT_NACK, &nack)?;
         Ok(d)
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
-    /// frontmost app instance; only the target's name is ever sent.
+    /// frontmost app instance; only the target's name is ever sent in Private mode.
     pub fn send_state(&mut self, held: Vec<String>, pointer: Point, frontmost: Option<TargetBinding>) -> Result<(), String> {
         let state = ClientState {
             held,
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            drive_consent: Some(self.cfg.drive_consent),
         };
         self.send(ev::CLIENT_STATE, &state)
     }

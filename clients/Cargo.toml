@@ -23,7 +23,11 @@ tungstenite = { version = "=0.30.0", default-features = false, features = ["hand
 freefall-linux = { path = "linux" }
 # Linux backends and app. Pure Rust: no -dev packages needed to build; libX11,
 # libGL/EGL and libxkbcommon are loaded at run time.
-x11rb = { version = "=0.13.2", features = ["randr", "composite", "xfixes"] }
+# "res" (X-Resource): the server-verified pid of a window's client, so a window
+# that lies in _NET_WM_PID never passes as the Private-mode target. "xinput":
+# raw input events for Esc twice and user takeover. "xkb": detectable
+# autorepeat for the push-to-talk hotkey.
+x11rb = { version = "=0.13.2", features = ["randr", "composite", "xfixes", "res", "xinput", "xkb"] }
 zbus = { version = "=5.12.0", default-features = false, features = ["blocking-api", "async-io"] }
 jpeg-encoder = "=0.7.1"
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "x11", "default_fonts"] }

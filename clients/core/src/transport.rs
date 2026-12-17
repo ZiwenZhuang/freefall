@@ -1,8 +1,8 @@
 //! The WebSocket to the brain, and an in-memory pair for tests.
 //!
-//! The skeleton speaks plain `ws://` to a brain on this machine only
-//! (127.0.0.1, ::1 or localhost). A remote brain over `wss://` is a later,
-//! opt-in step.
+//! Speaks plain `ws://` to a loopback brain on this machine only
+//! (127.0.0.1, ::1 or localhost). Remote `wss://` brains are not supported yet
+//! and are rejected with a clear message.
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -27,22 +27,83 @@ pub trait Transport {
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String>;
 }
 
-/// Parse `ws://HOST:PORT/v1/session` and refuse anything that is not loopback.
-pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
-    let rest = url.strip_prefix("ws://").ok_or("only ws:// to a local brain is supported")?;
-    let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, String::new()));
-    if path != SESSION_PATH {
-        return Err(format!("brain URL must end in {SESSION_PATH}"));
+/// Validate a brain WebSocket URL (mirroring `BrainLaunch.sessionURL`, restricted to
+/// loopback `ws://` only) and resolve it to a loopback `SocketAddr`.
+pub fn validate_brain_url(url: &str) -> Result<SocketAddr, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a valid ws:// address in Settings > Brain.".into());
+    }
+    if trimmed.contains('#') {
+        return Err("Brain URL must not contain a fragment (#).".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("wss://") {
+        return Err("Remote wss:// brains are not supported yet; use a local ws://127.0.0.1 address.".into());
+    }
+    let Some(rest) = trimmed.strip_prefix("ws://").or_else(|| trimmed.strip_prefix("WS://")) else {
+        return Err("Enter a valid ws:// address in Settings > Brain (only loopback ws:// is supported).".into());
+    };
+    let (authority, path) = rest
+        .split_once('/')
+        .map(|(a, p)| (a, format!("/{p}")))
+        .unwrap_or((rest, String::new()));
+    if authority.is_empty() {
+        return Err("Enter a valid ws:// address with a host in Settings > Brain.".into());
     }
     if authority.contains('@') {
         return Err("no credentials in the brain URL".into());
     }
-    let addrs: Vec<SocketAddr> = authority.to_socket_addrs().map_err(|e| format!("bad brain address: {e}"))?.collect();
+    // Strip query string from path if present; require /v1/session
+    let path_only = path.split_once('?').map(|(p, _)| p).unwrap_or(&path);
+    if path_only != SESSION_PATH {
+        return Err(format!("brain URL must end in {SESSION_PATH}"));
+    }
+    // Parse host and optional port (default 8765 if omitted)
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_open.split_once(']') else {
+            return Err("bad brain address: unclosed IPv6 bracket".into());
+        };
+        if tail.is_empty() {
+            (format!("[{h}]"), None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (format!("[{h}]"), Some(p))
+        } else {
+            return Err("bad brain address: unexpected characters after IPv6 host".into());
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+    if host.is_empty() || host == "[]" {
+        return Err("Enter a valid ws:// address with a host in Settings > Brain.".into());
+    }
+    let port: u16 = match port_str {
+        Some(p) => {
+            let n: u32 = p.parse().map_err(|_| "bad brain address: invalid port".to_string())?;
+            if !(1..=65535).contains(&n) {
+                return Err("bad brain address: port must be 1-65535".into());
+            }
+            n as u16
+        }
+        None => 8765,
+    };
+    let host_port = format!("{host}:{port}");
+    let addrs: Vec<SocketAddr> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("bad brain address: {e}"))?
+        .collect();
     let addr = addrs.first().copied().ok_or("bad brain address")?;
     if !addrs.iter().all(|a| a.ip().is_loopback()) {
-        return Err("the brain must be on this machine (loopback)".into());
+        return Err("Only a local loopback brain (127.0.0.1, localhost, or ::1) is supported.".into());
     }
     Ok(addr)
+}
+
+/// Alias kept for existing callers: parse `ws://HOST:PORT/v1/session` and refuse non-loopback.
+pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
+    validate_brain_url(url)
 }
 
 pub struct WsTransport {
@@ -51,11 +112,11 @@ pub struct WsTransport {
 
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
-        let addr = loopback_addr(url)?;
+        let addr = validate_brain_url(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        let (ws, _resp) = tungstenite::client::client(url, stream).map_err(|e| format!("handshake failed: {e}"))?;
+        let (ws, _resp) = tungstenite::client::client(url.trim(), stream).map_err(|e| format!("handshake failed: {e}"))?;
         Ok(WsTransport { ws })
     }
 }
@@ -120,13 +181,28 @@ mod tests {
 
     #[test]
     fn only_loopback_brains() {
-        assert!(loopback_addr("ws://127.0.0.1:8765/v1/session").is_ok());
-        assert!(loopback_addr("ws://[::1]:8765/v1/session").is_ok());
-        assert!(loopback_addr("ws://10.0.0.2:8765/v1/session").is_err());
-        assert!(loopback_addr("ws://8.8.8.8:80/v1/session").is_err());
-        assert!(loopback_addr("wss://127.0.0.1:8765/v1/session").is_err());
-        assert!(loopback_addr("ws://127.0.0.1:8765/other").is_err());
+        assert!(validate_brain_url("ws://127.0.0.1:8765/v1/session").is_ok());
+        assert!(validate_brain_url("ws://localhost:8765/v1/session").is_ok());
+        assert!(validate_brain_url("ws://[::1]:8765/v1/session").is_ok());
+        assert!(validate_brain_url("ws://127.0.0.1/v1/session").is_ok());
+        // Rejections mirroring BrainURLTests + loopback restriction
+        for bad in [
+            "",
+            "local-brain",
+            "http://127.0.0.1:8765/v1/session",
+            "ws:/v1/session",
+            "ws://127.0.0.1:99999/v1/session",
+            "ws://127.0.0.1:0/v1/session",
+            "ws://127.0.0.1:8765/v1/session#frag",
+            "ws://10.0.0.2:8765/v1/session",
+            "ws://8.8.8.8:80/v1/session",
+            "wss://127.0.0.1:8765/v1/session",
+            "wss://brain.example.com/v1/session",
+            "ws://127.0.0.1:8765/other",
+        ] {
+            assert!(validate_brain_url(bad).is_err(), "{bad}");
+        }
         let with_credentials = format!("ws://user{}127.0.0.1:8765/v1/session", '@');
-        assert!(loopback_addr(&with_credentials).is_err());
+        assert!(validate_brain_url(&with_credentials).is_err());
     }
 }

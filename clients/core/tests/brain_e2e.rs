@@ -105,7 +105,7 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
     let click = c.results.iter().find(|r| r.observed.as_ref().is_some_and(|o| o["planned"].to_string().contains("mouse_down")));
     assert!(click.is_some(), "the demo click was planned: {:?}", c.results);
     assert!(c.said.iter().any(|s| s.contains("dry run")), "{:?}", c.said);
-    assert!(h.posted.borrow().is_empty(), "dry-run posts nothing");
+    assert!(h.posted.lock().unwrap().is_empty(), "dry-run posts nothing");
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn the_binaries_runner_finishes_the_demo() {
 fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let Some(b) = brain() else { return };
     let (backends, h) = fakes::backends(Some(APP));
-    h.tree.borrow_mut().push(AxNode {
+    h.tree.lock().unwrap().push(AxNode {
         role: "button".into(), title: Some("Search".into()), enabled: true, owner: Some(APP),
         rect: [600, 300, 80, 30], ..Default::default()
     });
@@ -138,9 +138,9 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     c.start(Duration::from_secs(5)).unwrap();
     run_demo(&mut c);
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
-    let posted = h.posted.borrow();
+    let posted = h.posted.lock().unwrap();
     assert!(!posted.is_empty(), "background input went to the fake target");
     assert!(posted.iter().all(|(m, _)| *m == Mode::Background));
-    assert!(h.ax_reads.borrow().iter().all(|r| *r == APP));
+    assert!(h.ax_reads.lock().unwrap().iter().all(|r| *r == APP));
     assert!(!c.log.iter().any(|l| l.starts_with("brain error")), "{:?}", c.log);
 }

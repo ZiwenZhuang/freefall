@@ -96,8 +96,8 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
     assert_eq!(r[3]["error"], json!("no_frame_mapping"));
     assert!(r[4]["error"].as_str().unwrap().starts_with("bad_command: mode drive"));
     assert_eq!(r[5]["error"], json!("no_target_app"));
-    assert!(h.posted.borrow().is_empty(), "dry-run never posts");
-    assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
+    assert!(h.posted.lock().unwrap().is_empty(), "dry-run never posts");
+    assert!(h.ax_reads.lock().unwrap().is_empty(), "no app is read without a target");
 }
 
 #[test]
@@ -110,13 +110,13 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
     assert_eq!(brain.expect("ax.result"), json!({"query_id": "q1", "app": null, "elements": []}));
-    assert!(h.ax_reads.borrow().is_empty());
+    assert!(h.ax_reads.lock().unwrap().is_empty());
 }
 
 #[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
-    h.tree.borrow_mut().extend([button("Search", [600, 300, 80, 30], true), button("Later", [100, 100, 80, 30], false)]);
+    h.tree.lock().unwrap().extend([button("Search", [600, 300, 80, 30], true), button("Later", [100, 100, 80, 30], false)]);
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     let meta = brain.expect("media.frame.meta");
@@ -144,11 +144,11 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     assert_eq!(r[2]["error"], json!("element_disabled"));
     assert_eq!(r[3]["error"], json!("stale_target"));
     assert_eq!(r[4]["observed"]["via"], json!("pid-events"));
-    assert_eq!(h.acted.borrow().len(), 2);
-    assert!(h.posted.borrow().iter().all(|(m, _)| *m == Mode::Background));
+    assert_eq!(h.acted.lock().unwrap().len(), 2);
+    assert!(h.posted.lock().unwrap().iter().all(|(m, _)| *m == Mode::Background));
 
     // The element moved: the old table no longer holds.
-    h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
+    h.tree.lock().unwrap()[0].rect = [10, 10, 80, 30];
     let r = command(&mut brain, &mut c, json!([{"cmd_id": "c6", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]));
     assert_eq!(r[0]["error"], json!("stale_target"));
     // Queries answer with the target's elements only.
@@ -157,7 +157,7 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
     let res = brain.expect("ax.result");
     assert_eq!(res["app"], json!("FixtureApp"));
     assert_eq!(res["elements"].as_array().unwrap().len(), 2);
-    assert!(h.ax_reads.borrow().iter().all(|b| *b == APP));
+    assert!(h.ax_reads.lock().unwrap().iter().all(|b| *b == APP));
 }
 
 #[test]
@@ -165,12 +165,12 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
     let (mut c, mut brain, h) = session(Mode::DryRun, true);
     assert!(c.capture_once().unwrap());
     while !brain.idle() {}
-    h.alive.borrow_mut().insert(APP.pid, 999); // same pid, another process
+    h.alive.lock().unwrap().insert(APP.pid, 999); // same pid, another process
     assert!(!c.capture_once().unwrap());
-    h.alive.borrow_mut().insert(APP.pid, APP.start_time);
+    h.alive.lock().unwrap().insert(APP.pid, APP.start_time);
     assert!(!c.capture_once().unwrap(), "latched");
     assert!(brain.idle(), "nothing sent after the guard tripped");
-    assert_eq!(*h.grabs.borrow(), 2);
+    assert_eq!(*h.grabs.lock().unwrap(), 2);
     assert!(c.log.iter().any(|l| l.contains("pid was reused")));
 }
 
@@ -179,14 +179,14 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
     while !brain.idle() {}
-    let esc = |t| UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t };
+    let esc = |t| UserEvent::new(UserEventKind::KeyDown { escape: true }, 0, t);
     assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
     assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
     assert_eq!(brain.expect("computer.input.nack"), json!({"scope": "escape", "cmd_ids": [], "released": []}));
     assert!(c.stopped());
     let r = command(&mut brain, &mut c, json!([{"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "background"}]));
     assert_eq!(r[0]["ok"], json!(false));
-    assert!(h.posted.borrow().is_empty());
+    assert!(h.posted.lock().unwrap().is_empty());
     assert!(!c.capture_once().unwrap());
 }
 

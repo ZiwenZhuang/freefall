@@ -2,8 +2,8 @@
 //! `protocol/freefall-protocol.v1.json`; `clients/core/tests/spec.rs` checks this file
 //! against it.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 pub const SESSION_PATH: &str = "/v1/session";
 pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
@@ -54,8 +54,8 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::LIVE_TRANSCRIPT, ev::LIVE_ACTIVITY, ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Full v1 client capabilities advertised in `session.create`.
+pub const CAPABILITIES: [&str; 4] = ["ax.query", "ax.elements", "live", "voice.out"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -63,10 +63,12 @@ pub enum Mode {
     /// Plan every event, post nothing. The default.
     #[default]
     DryRun,
-    /// Act on the bound target app only, without the user's pointer.
+    /// Act in apps without taking the user's pointer.
     Background,
     /// Post real input; needs explicit drive consent.
     Drive,
+    /// Explains, points and draws; never acts.
+    Guide,
 }
 
 impl Mode {
@@ -75,6 +77,7 @@ impl Mode {
             Mode::DryRun => "dry-run",
             Mode::Background => "background",
             Mode::Drive => "drive",
+            Mode::Guide => "guide",
         }
     }
     pub fn parse(s: &str) -> Option<Mode> {
@@ -82,6 +85,33 @@ impl Mode {
             "dry-run" => Some(Mode::DryRun),
             "background" => Some(Mode::Background),
             "drive" => Some(Mode::Drive),
+            "guide" => Some(Mode::Guide),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    /// Whole display (default).
+    #[default]
+    Screen,
+    /// Private mode: only the bound target app's windows.
+    App,
+}
+
+impl CaptureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureMode::Screen => "screen",
+            CaptureMode::App => "app",
+        }
+    }
+    pub fn parse(s: &str) -> Option<CaptureMode> {
+        match s {
+            "screen" => Some(CaptureMode::Screen),
+            "app" => Some(CaptureMode::App),
             _ => None,
         }
     }
@@ -123,6 +153,10 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -186,11 +220,29 @@ pub struct Point {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
-    /// The target's name when it is frontmost, else null: never another app's name.
+    /// In Private mode: the target's name when it is frontmost, else null.
+    /// On the whole screen: the frontmost app's name.
     pub frontmost_app: Option<String>,
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TaskAction {
+    pub task_id: Value,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct InputAudioEnd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<Point>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -235,6 +287,8 @@ pub struct AxResult {
     pub query_id: String,
     pub app: Option<String>,
     pub elements: Vec<AxElement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<[i64; 4]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
 }
@@ -291,6 +345,21 @@ pub struct WireCommand {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Commands {
     pub cmds: Vec<WireCommand>,
+    #[serde(default)]
+    pub turn: Option<String>,
+    #[serde(default)]
+    pub frame_seq: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SafetyEvent {
+    pub cmd_id: String,
+    #[serde(default)]
+    pub risk: Option<f64>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -300,6 +369,16 @@ pub struct ConfirmRequest {
     pub cmd_id: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InkDraw {
+    pub shape: String,
+    pub params: Map<String, Value>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -320,24 +399,110 @@ pub struct AxQuery {
     pub app: Option<String>,
 }
 
+fn de_notes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Option::<Value>::deserialize(deserializer)?;
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(if s.is_empty() { Vec::new() } else { vec![s] }),
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s),
+                other => Err(serde::de::Error::custom(format!("expected string note, got {other}"))),
+            })
+            .collect(),
+        Some(other) => Err(serde::de::Error::custom(format!("expected string or array for notes, got {other}"))),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default, deserialize_with = "de_notes")]
+    pub notes: Vec<String>,
 }
 
-/// A decoded brain event. Events this skeleton does not act on stay `Other`.
+impl TaskUpdated {
+    pub fn task_id_string(&self) -> String {
+        match &self.task_id {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ClockReport {
+    pub cmd_id: String,
+    #[serde(default)]
+    pub obs: Option<f64>,
+    #[serde(default)]
+    pub net: Option<f64>,
+    #[serde(default)]
+    pub inf: Option<f64>,
+    #[serde(default)]
+    pub line: Option<f64>,
+    #[serde(default)]
+    pub disp: Option<f64>,
+    #[serde(default)]
+    pub app: Option<f64>,
+    #[serde(default)]
+    pub fb: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub audio_rate: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: String,
+    pub text: String,
+    #[serde(default, rename = "final")]
+    pub is_final: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: String,
+    pub active: bool,
+    #[serde(default)]
+    pub interrupted: Option<bool>,
+}
+
+/// A decoded brain event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
+    SafetyStarted(SafetyEvent),
+    SafetyFinished(SafetyEvent),
     ConfirmRequest(ConfirmRequest),
+    InkDraw(InkDraw),
     Say(Say),
-    Error(ErrorEvent),
-    AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    ClockReport(ClockReport),
+    Error(ErrorEvent),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
+    AxQuery(AxQuery),
     Other(String),
 }
 
@@ -351,11 +516,18 @@ impl BrainEvent {
             ev::SESSION_CREATED => BrainEvent::SessionCreated(data(&env)?),
             ev::LABEL_UPDATED => BrainEvent::Label(data(&env)?),
             ev::COMMANDS => BrainEvent::Commands(data(&env)?),
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
-            ev::ERROR => BrainEvent::Error(data(&env)?),
-            ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::CLOCK_REPORT => BrainEvent::ClockReport(data(&env)?),
+            ev::ERROR => BrainEvent::Error(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
+            ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -381,26 +553,80 @@ mod tests {
     #[test]
     fn modes_use_wire_names() {
         assert_eq!(serde_json::to_string(&Mode::DryRun).unwrap(), "\"dry-run\"");
+        assert_eq!(serde_json::to_string(&Mode::Guide).unwrap(), "\"guide\"");
         assert_eq!(Mode::parse("drive"), Some(Mode::Drive));
+        assert_eq!(Mode::parse("guide"), Some(Mode::Guide));
         assert_eq!(Mode::default(), Mode::DryRun);
+        assert_eq!(serde_json::to_string(&CaptureMode::Screen).unwrap(), "\"screen\"");
+        assert_eq!(serde_json::to_string(&CaptureMode::App).unwrap(), "\"app\"");
     }
 
     #[test]
-    fn parses_commands_and_rejects_unknown_events() {
+    fn parses_all_brain_events_and_rejects_unknown() {
         let text = r#"{"type":"computer.commands","id":"e","session":"s","ts":1,
-            "data":{"cmds":[{"cmd_id":"c1","line":"click 10 20","seq":3,"frame_seq":3,"mode":"dry-run",
+            "data":{"turn":"t1","frame_seq":3,"cmds":[{"cmd_id":"c1","line":"click 10 20","seq":3,"frame_seq":3,"mode":"dry-run",
             "target":{"x":10,"y":20,"display":1}}]}}"#;
         match BrainEvent::parse(text).unwrap() {
             BrainEvent::Commands(c) => {
+                assert_eq!(c.turn.as_deref(), Some("t1"));
+                assert_eq!(c.frame_seq, Some(3));
                 assert_eq!(c.cmds[0].mode, Some(Mode::DryRun));
                 assert_eq!(c.cmds[0].target.unwrap().display, Some(1));
             }
             other => panic!("{other:?}"),
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
-        assert_eq!(
-            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
-            BrainEvent::Other("clock.report".into())
-        );
+
+        match BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c","obs":12.5,"inf":300.0}}"#).unwrap() {
+            BrainEvent::ClockReport(r) => {
+                assert_eq!(r.cmd_id, "c");
+                assert_eq!(r.obs, Some(12.5));
+                assert_eq!(r.inf, Some(300.0));
+                assert_eq!(r.app, None);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // task.updated: int id and string notes, or string id and array notes
+        match BrainEvent::parse(r#"{"type":"task.updated","data":{"task_id":7,"state":"done","title":"Go","notes":"all good"}}"#).unwrap() {
+            BrainEvent::TaskUpdated(t) => {
+                assert_eq!(t.task_id_string(), "7");
+                assert_eq!(t.notes, vec!["all good"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        match BrainEvent::parse(r#"{"type":"task.updated","data":{"task_id":"t_9","state":"active","title":"Go","notes":["a","b"]}}"#).unwrap() {
+            BrainEvent::TaskUpdated(t) => {
+                assert_eq!(t.task_id_string(), "t_9");
+                assert_eq!(t.notes, vec!["a", "b"]);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // live events
+        match BrainEvent::parse(r#"{"type":"live.state","data":{"on":true,"provider":"gemini-live","fps":1.5,"audio_rate":24000}}"#).unwrap() {
+            BrainEvent::LiveState(l) => {
+                assert!(l.on);
+                assert_eq!(l.provider.as_deref(), Some("gemini-live"));
+                assert_eq!(l.fps, Some(1.5));
+            }
+            other => panic!("{other:?}"),
+        }
+        match BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"agent","text":"hi","final":true}}"#).unwrap() {
+            BrainEvent::LiveTranscript(t) => {
+                assert_eq!(t.role, "agent");
+                assert_eq!(t.text, "hi");
+                assert_eq!(t.is_final, Some(true));
+            }
+            other => panic!("{other:?}"),
+        }
+        match BrainEvent::parse(r#"{"type":"live.activity","data":{"who":"agent","active":false,"interrupted":true}}"#).unwrap() {
+            BrainEvent::LiveActivity(a) => {
+                assert_eq!(a.who, "agent");
+                assert!(!a.active);
+                assert_eq!(a.interrupted, Some(true));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

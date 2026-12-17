@@ -1,12 +1,15 @@
 //! Client-side safety: Esc twice stops everything, user input interrupts the
-//! agent, the session mode gates every command, and confirmations default to
-//! deny. Mirrors `KillSwitch` and `InputArbiter` in the Swift client.
+//! agent, pointer tolerance, stale-target history, the session mode gates every
+//! command, and confirmations default to deny. Mirrors `Safety.swift`.
 
 use crate::protocol::Mode;
 
 /// Tag put on every input event the agent posts, so the monitor can tell agent
 /// input from the user's. Same value as the Python core and the Swift client.
 pub const EVENT_TAG: i64 = 0x05C7_D1FE;
+
+/// Guide mode refusal message (mirrors `Executor.guideRefusal`).
+pub const GUIDE_REFUSAL: &str = "guide_mode: Guide never acts; point, circle or say instead";
 
 #[derive(Debug, Clone, Default)]
 pub struct KillSwitch {
@@ -49,13 +52,71 @@ impl KillSwitch {
     }
 }
 
+/// How much pointer motion counts as user takeover (Settings > Safety).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerTolerance {
+    Sensitive,
+    #[default]
+    Standard,
+    Assistive,
+}
+
+impl PointerTolerance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PointerTolerance::Sensitive => "sensitive",
+            PointerTolerance::Standard => "standard",
+            PointerTolerance::Assistive => "assistive",
+        }
+    }
+    pub fn parse(s: &str) -> Option<PointerTolerance> {
+        match s {
+            "sensitive" => Some(PointerTolerance::Sensitive),
+            "standard" => Some(PointerTolerance::Standard),
+            "assistive" => Some(PointerTolerance::Assistive),
+            _ => None,
+        }
+    }
+    pub fn move_threshold(self) -> usize {
+        if self == PointerTolerance::Sensitive { 2 } else { 3 }
+    }
+    pub fn move_window(self) -> f64 {
+        if self == PointerTolerance::Assistive { 0.5 } else { 0.25 }
+    }
+    pub fn min_travel(self) -> f64 {
+        if self == PointerTolerance::Assistive { 48.0 } else { 0.0 }
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            PointerTolerance::Sensitive => "Sensitive",
+            PointerTolerance::Standard => "Standard",
+            PointerTolerance::Assistive => "Assistive",
+        }
+    }
+    pub fn note(self) -> &'static str {
+        match self {
+            PointerTolerance::Sensitive => "The smallest pointer move stops a task.",
+            PointerTolerance::Standard => "A short pointer move stops a task.",
+            PointerTolerance::Assistive => {
+                "For gamepad, head and other assistive pointers: drift is ignored, a deliberate move still stops a task."
+            }
+        }
+    }
+    /// Background mode always uses Standard; Drive and DryRun use the chosen tolerance.
+    pub fn effective(self, mode: Mode) -> PointerTolerance {
+        if mode == Mode::Background { PointerTolerance::Standard } else { self }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
     KeyDown { escape: bool },
     KeyUp,
+    FlagsChanged,
     MouseDown,
     MouseUp,
     MouseMove,
+    MouseDrag,
     Scroll,
 }
 
@@ -65,6 +126,23 @@ pub struct UserEvent {
     /// The tag the OS reports for the event (`EVENT_TAG` for agent input).
     pub tag: i64,
     pub t: f64,
+    /// Pointer location in global points when known (used for Assistive travel check).
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+impl UserEvent {
+    pub fn new(kind: UserEventKind, tag: i64, t: f64) -> Self {
+        UserEvent { kind, tag, t, x: None, y: None }
+    }
+    pub fn with_pos(mut self, x: f64, y: f64) -> Self {
+        self.x = Some(x);
+        self.y = Some(y);
+        self
+    }
+    pub fn is_ours(&self) -> bool {
+        self.tag == EVENT_TAG
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,20 +154,55 @@ pub enum Decision {
     KillAll,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
-    moves: Vec<f64>,
+    pub move_threshold: usize,
+    pub move_window: f64,
+    pub min_travel: f64,
+    moves: Vec<(f64, Option<f64>, Option<f64>)>,
+    last_user_input: Option<f64>,
+}
+
+impl Default for InputArbiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InputArbiter {
     pub fn new() -> Self {
-        InputArbiter { kill: KillSwitch::new(), moves: Vec::new() }
+        Self::with_tolerance(PointerTolerance::Standard)
+    }
+    pub fn with_tolerance(t: PointerTolerance) -> Self {
+        let mut a = InputArbiter {
+            kill: KillSwitch::new(),
+            move_threshold: t.move_threshold(),
+            move_window: t.move_window(),
+            min_travel: t.min_travel(),
+            moves: Vec::new(),
+            last_user_input: None,
+        };
+        a.apply(t);
+        a
+    }
+    pub fn apply(&mut self, t: PointerTolerance) {
+        self.move_threshold = t.move_threshold();
+        self.move_window = t.move_window();
+        self.min_travel = t.min_travel();
+        self.moves.clear();
+    }
+    pub fn last_user_input(&self) -> Option<f64> {
+        self.last_user_input
+    }
+    pub fn idle_for(&self, now: f64) -> f64 {
+        self.last_user_input.map(|t| now - t).unwrap_or(f64::INFINITY)
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
-        if e.tag == EVENT_TAG {
+        if e.is_ours() {
             return Decision::Ignore;
         }
+        self.last_user_input = Some(e.t);
         if let UserEventKind::KeyDown { escape: true } = e.kind {
             if self.kill.on_escape(e.t) {
                 return Decision::KillAll;
@@ -100,14 +213,100 @@ impl InputArbiter {
             return Decision::Ignore;
         }
         match e.kind {
-            UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
+            UserEventKind::KeyDown { .. }
+            | UserEventKind::FlagsChanged
+            | UserEventKind::MouseDown
+            | UserEventKind::MouseDrag
+            | UserEventKind::Scroll => Decision::Interrupt,
             UserEventKind::MouseMove => {
-                self.moves.retain(|t| e.t - t <= 0.25);
-                self.moves.push(e.t);
-                if self.moves.len() >= 3 { Decision::Interrupt } else { Decision::Ignore }
+                self.moves.retain(|(t, _, _)| e.t - t <= self.move_window);
+                self.moves.push((e.t, e.x, e.y));
+                if self.moves.len() < self.move_threshold {
+                    return Decision::Ignore;
+                }
+                if self.min_travel > 0.0
+                    && let Some((_, Some(ax), Some(ay))) = self.moves.first()
+                    && let (Some(bx), Some(by)) = (e.x, e.y)
+                {
+                    return if (bx - ax).hypot(by - ay) >= self.min_travel {
+                        Decision::Interrupt
+                    } else {
+                        Decision::Ignore
+                    };
+                }
+                Decision::Interrupt
             }
             UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
         }
+    }
+}
+
+/// Stale-target check (mirrors Swift `FrameHistory`): drop a command whose frame
+/// is older than `stale_ms` when a later frame's `changed_rect` touches the target.
+#[derive(Debug, Clone)]
+pub struct FrameHistory {
+    pub stale_ms: f64,
+    pub capacity: usize,
+    entries: Vec<FrameHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameHistoryEntry {
+    pub seq: u32,
+    pub ts: f64,
+    /// `None` = unknown change (assume changed), `Some([])` = heartbeat (unchanged),
+    /// `Some([x, y, w, h])` = changed rect in frame pixels.
+    pub changed_rect: Option<Vec<i64>>,
+}
+
+impl Default for FrameHistory {
+    fn default() -> Self {
+        Self::new(1500.0, 64)
+    }
+}
+
+impl FrameHistory {
+    pub fn new(stale_ms: f64, capacity: usize) -> Self {
+        FrameHistory { stale_ms, capacity, entries: Vec::new() }
+    }
+    pub fn record(&mut self, seq: u32, ts: f64, changed_rect: Option<Vec<i64>>) {
+        self.entries.push(FrameHistoryEntry { seq, ts, changed_rect });
+        if self.entries.len() > self.capacity {
+            let excess = self.entries.len() - self.capacity;
+            self.entries.drain(0..excess);
+        }
+    }
+    pub fn latest(&self) -> Option<&FrameHistoryEntry> {
+        self.entries.last()
+    }
+    pub fn is_stale(&self, seq: Option<u32>, now: f64, point: Option<(i64, i64)>, radius: i64) -> bool {
+        let Some(seq) = seq else { return false };
+        let Some(base) = self.entries.iter().find(|e| e.seq == seq) else { return false };
+        if (now - base.ts) * 1000.0 <= self.stale_ms {
+            return false;
+        }
+        let later: Vec<&FrameHistoryEntry> = self.entries.iter().filter(|e| e.seq > seq).collect();
+        if later.is_empty() {
+            return false;
+        }
+        let Some((px, py)) = point else { return true };
+        for e in later {
+            let Some(r) = &e.changed_rect else { return true };
+            if r.is_empty() {
+                continue; // heartbeat: nothing changed
+            }
+            if r.len() != 4 {
+                return true;
+            }
+            let hit = px + radius >= r[0]
+                && px - radius <= r[0] + r[2]
+                && py + radius >= r[1]
+                && py - radius <= r[1] + r[3];
+            if hit {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -119,18 +318,24 @@ pub enum ConfirmPolicy {
     Approve,
 }
 
+/// Whether user input interrupts commands in `mode` (when not overridden).
+/// Drive and DryRun interrupt; Background and Guide do not.
+pub fn interrupts_on_input(mode: Mode, override_opt: Option<bool>) -> bool {
+    override_opt.unwrap_or(!matches!(mode, Mode::Background | Mode::Guide))
+}
+
 /// May a command with `cmd_mode` run in a session in `session_mode`?
-/// Err is the `bad_command` reason sent back.
-pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: bool, bound: bool) -> Result<(), String> {
+/// `bound` is kept for API compatibility; Background mode is allowed on both
+/// whole screen and Private mode (mirrors Swift `Executor`).
+pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: bool, _bound: bool) -> Result<(), String> {
     if let Some(m) = cmd_mode
         && m != session_mode
+        && m != Mode::DryRun
     {
         return Err(format!("bad_command: mode {} in a {} session", m.as_str(), session_mode.as_str()));
     }
     match session_mode {
-        Mode::DryRun => Ok(()),
-        Mode::Background if !bound => Err("no_target_app".into()),
-        Mode::Background => Ok(()),
+        Mode::DryRun | Mode::Background | Mode::Guide => Ok(()),
         Mode::Drive if !drive_consent => Err("bad_command: drive needs consent".into()),
         Mode::Drive => Ok(()),
     }
@@ -141,7 +346,7 @@ mod tests {
     use super::*;
 
     fn key(escape: bool, t: f64) -> UserEvent {
-        UserEvent { kind: UserEventKind::KeyDown { escape }, tag: 0, t }
+        UserEvent::new(UserEventKind::KeyDown { escape }, 0, t)
     }
 
     #[test]
@@ -156,21 +361,63 @@ mod tests {
     #[test]
     fn agent_input_is_ignored_and_user_input_interrupts() {
         let mut a = InputArbiter::new();
-        let ours = UserEvent { kind: UserEventKind::MouseDown, tag: EVENT_TAG, t: 0.0 };
+        let ours = UserEvent::new(UserEventKind::MouseDown, EVENT_TAG, 0.0);
         assert_eq!(a.observe(ours, true), Decision::Ignore);
-        assert_eq!(a.observe(UserEvent { kind: UserEventKind::MouseDown, tag: 0, t: 0.1 }, true), Decision::Interrupt);
+        assert_eq!(a.observe(UserEvent::new(UserEventKind::MouseDown, 0, 0.1), true), Decision::Interrupt);
+        assert_eq!(a.observe(UserEvent::new(UserEventKind::FlagsChanged, 0, 0.15), true), Decision::Interrupt);
+        assert_eq!(a.observe(UserEvent::new(UserEventKind::MouseDrag, 0, 0.18), true), Decision::Interrupt);
         assert_eq!(a.observe(key(false, 0.2), false), Decision::Ignore);
-        let mv = |t| UserEvent { kind: UserEventKind::MouseMove, tag: 0, t };
+        let mv = |t| UserEvent::new(UserEventKind::MouseMove, 0, t);
         assert_eq!(a.observe(mv(1.0), true), Decision::Ignore);
         assert_eq!(a.observe(mv(1.1), true), Decision::Ignore);
         assert_eq!(a.observe(mv(1.2), true), Decision::Interrupt);
     }
 
     #[test]
+    fn pointer_tolerances_sensitive_and_assistive() {
+        // Sensitive: 2 moves in 0.25s
+        let mut s = InputArbiter::with_tolerance(PointerTolerance::Sensitive);
+        assert_eq!(s.observe(UserEvent::new(UserEventKind::MouseMove, 0, 1.0), true), Decision::Ignore);
+        assert_eq!(s.observe(UserEvent::new(UserEventKind::MouseMove, 0, 1.1), true), Decision::Interrupt);
+
+        // Assistive: 3 moves in 0.5s AND >= 48pt travel
+        let mut a = InputArbiter::with_tolerance(PointerTolerance::Assistive);
+        let mv = |t, x, y| UserEvent::new(UserEventKind::MouseMove, 0, t).with_pos(x, y);
+        // Jitter in place: does not interrupt
+        assert_eq!(a.observe(mv(1.0, 100.0, 100.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(1.1, 104.0, 102.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(1.2, 102.0, 103.0), true), Decision::Ignore);
+        // Deliberate move >= 48pt: interrupts
+        assert_eq!(a.observe(mv(1.3, 160.0, 100.0), true), Decision::Interrupt);
+
+        // Background keeps Standard
+        assert_eq!(PointerTolerance::Assistive.effective(Mode::Background), PointerTolerance::Standard);
+        assert_eq!(PointerTolerance::Assistive.effective(Mode::Drive), PointerTolerance::Assistive);
+    }
+
+    #[test]
+    fn frame_history_stale_and_heartbeats() {
+        let mut h = FrameHistory::default();
+        h.record(1, 0.0, Some(vec![0, 0, 1280, 800]));
+        h.record(2, 1.0, Some(vec![])); // heartbeat
+        // Even after 2 seconds, only a heartbeat followed -> not stale
+        assert!(!h.is_stale(Some(1), 2.0, Some((640, 400)), 48));
+        // Change far away from (640, 400) -> not stale
+        h.record(3, 2.0, Some(vec![0, 0, 50, 50]));
+        assert!(!h.is_stale(Some(1), 2.1, Some((640, 400)), 48));
+        // Change touching (640, 400) within radius 48 -> stale
+        h.record(4, 2.2, Some(vec![600, 380, 20, 20]));
+        assert!(h.is_stale(Some(1), 2.3, Some((640, 400)), 48));
+        // Within stale_ms -> not stale
+        assert!(!h.is_stale(Some(1), 1.0, Some((640, 400)), 48));
+    }
+
+    #[test]
     fn modes_gate_commands() {
         assert!(check_mode(Mode::DryRun, Some(Mode::DryRun), false, false).is_ok());
         assert!(check_mode(Mode::DryRun, Some(Mode::Drive), true, true).is_err());
-        assert_eq!(check_mode(Mode::Background, None, false, false), Err("no_target_app".into()));
+        assert!(check_mode(Mode::Background, None, false, false).is_ok());
+        assert!(check_mode(Mode::Guide, None, false, false).is_ok());
         assert!(check_mode(Mode::Drive, None, false, true).is_err());
         assert!(check_mode(Mode::Drive, None, true, false).is_ok());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
