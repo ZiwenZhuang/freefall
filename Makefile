@@ -14,6 +14,14 @@ help:
 	@echo "make test        Python tests and Swift tests"
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make clean       remove .venv and build output"
+	@echo ""
+	@echo "Linux (X11, docs/linux/README.md):"
+	@echo "make linux-app       Python brain + freefall-app + menu entry (scripts/install-linux.sh)"
+	@echo "make linux-run       start freefall-app (it starts its brain by itself)"
+	@echo "make linux-doctor    display, accessibility, audio, keyring and brain checks, with fixes"
+	@echo "make linux-demo      dry run of the Linux client on your real screen with the demo model"
+	@echo "make linux-shots     render every app screen, light and dark, to docs/linux/shots"
+	@echo "make test-linux-app  the desktop app's tests"
 
 app:
 	scripts/install.sh
@@ -27,8 +35,11 @@ brain-only:
 open:
 	open app/build/Freefall.app
 
+UNAME := $(shell uname -s)
+INSTALL := $(if $(filter Linux,$(UNAME)),scripts/install-linux.sh,scripts/install.sh)
+
 $(PY):
-	scripts/install.sh --brain
+	$(INSTALL) --brain
 
 brain: $(PY)
 	$(CLI) serve
@@ -87,3 +98,32 @@ test-macos:
 build-clients:
 	cargo build --locked --release --manifest-path $(CLIENTS)
 
+
+# ---------------------------------------------------------------- Linux desktop (docs/linux/README.md)
+# Dry run only for now: the Linux input backend plans and shows actions and posts nothing.
+CARGO_LINUX := scripts/linux-cargo.sh
+LINUX_BIN := clients/target/release
+
+.PHONY: linux-app linux-app-debug linux-run linux-doctor linux-demo linux-shots test-linux-app
+
+linux-app:
+	scripts/install-linux.sh
+
+linux-app-debug:
+	scripts/install-linux.sh --debug
+
+linux-run:
+	@test -x $(LINUX_BIN)/freefall-app || scripts/install-linux.sh
+	$(LINUX_BIN)/freefall-app
+
+linux-doctor: venv
+	$(CARGO_LINUX) run --quiet --locked --manifest-path $(CLIENTS) -p freefall-linux -- doctor
+
+linux-demo: venv
+	scripts/linux-demo.sh
+
+linux-shots:
+	scripts/linux-shots.sh
+
+test-linux-app:
+	$(CARGO_LINUX) test --locked --manifest-path $(CLIENTS) -p freefall-linux-app
