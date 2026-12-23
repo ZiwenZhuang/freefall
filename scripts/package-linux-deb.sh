@@ -63,6 +63,7 @@ PKG_VER="${APP_VER}-${PKG_REV}"
 
 # ---------------------------------------------------------------- Staging tree
 STAGE="$(mktemp -d)"
+chmod 0755 "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 
 step "Staging package freefall_${PKG_VER}_${ARCH}"
@@ -123,9 +124,12 @@ else
     "$ROOT"
 fi
 
-# Drop __pycache__ and build metadata bloat for a smaller, reproducible package.
+# Drop __pycache__, uv lockfile, and normalize permissions for a clean package.
+rm -f "$STAGE/usr/lib/freefall/python/.lock"
 find "$STAGE/usr/lib/freefall/python" -type d -name '__pycache__' -exec rm -rf {} +
 find "$STAGE/usr/lib/freefall/python" -type f -name '*.pyc' -delete
+find "$STAGE/usr" -type d -exec chmod 0755 {} +
+chmod -R go-w "$STAGE/usr"
 
 # Smoke-test the bundled brain against /usr/bin/python3.
 PYTHONPATH="$STAGE/usr/lib/freefall/python" /usr/bin/python3 -m freefall.cli --version >/dev/null \
