@@ -229,14 +229,26 @@ pub fn show_onboarding(
                             PermissionPane::Microphone => "Open Sound Settings",
                             PermissionPane::Screen => "Open Display Settings",
                         };
-                        if components::primary_button(ui, btn_label, true, pal).clicked() {
-                            open_permission_settings(pane);
-                        }
-                        ui.add_space(8.0);
-                        if components::secondary_button(ui, "Not now", true, pal).clicked()
-                            && let Some(next) = ui_state.page.next()
-                        {
-                            ui_state.page = next;
+                        if granted {
+                            if components::primary_button(ui, "Continue", true, pal).clicked()
+                                && let Some(next) = ui_state.page.next()
+                            {
+                                ui_state.page = next;
+                            }
+                            ui.add_space(8.0);
+                            if components::secondary_button(ui, btn_label, true, pal).clicked() {
+                                open_permission_settings(pane);
+                            }
+                        } else {
+                            if components::primary_button(ui, btn_label, true, pal).clicked() {
+                                open_permission_settings(pane);
+                            }
+                            ui.add_space(8.0);
+                            if components::secondary_button(ui, "Not now", true, pal).clicked()
+                                && let Some(next) = ui_state.page.next()
+                            {
+                                ui_state.page = next;
+                            }
                         }
                     });
                     ui.add_space(14.0);
