@@ -204,3 +204,36 @@ def test_gemini_stt_mocked(monkeypatch):
     assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert seen["key"] == "test-key"
     assert seen["mime"] == "audio/wav"
+
+
+def test_deepseek_stt_and_independent_stt_overrides(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+    monkeypatch.setenv("STT_API_KEY", "override-stt-key")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["url"] = str(req.url)
+        seen["auth"] = req.headers.get("authorization")
+        seen["body"] = req.content
+        return httpx.Response(200, json={"request_id": "r1", "text": "open terminal", "duration_ms": 100})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg = Config(stt_base_url="https://asr.example.com/v1")
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("deepseek:asr", cfg)
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+
+    assert text == "open terminal"
+    assert seen["url"] == "https://asr.example.com/v1/tools/asr"
+    assert seen["auth"] == "Bearer override-stt-key"
+    assert b"RIFF" in seen["body"]

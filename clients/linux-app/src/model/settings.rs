@@ -183,6 +183,8 @@ pub struct AppSettings {
     pub live_provider: String,
     #[serde(rename = "sttProvider")]
     pub stt_provider: String,
+    #[serde(rename = "sttBaseURL")]
+    pub stt_base_url: String,
     #[serde(rename = "autoStartBrain")]
     pub auto_start_brain: bool,
     #[serde(rename = "voiceOn")]
@@ -218,6 +220,7 @@ impl Default for AppSettings {
             disclosure_accepted: false,
             live_provider: DEFAULT_LIVE_PROVIDER.to_string(),
             stt_provider: String::new(),
+            stt_base_url: String::new(),
             auto_start_brain: true,
             voice_on: true,
             voice_engine: VoiceEngine::System,

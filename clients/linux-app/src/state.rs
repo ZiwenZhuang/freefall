@@ -784,21 +784,30 @@ impl AppState {
         );
         let has_openai = self.persist && keys::has_key("OPENAI_API_KEY");
         let has_gemini = self.persist && keys::has_key("GEMINI_API_KEY");
+        let has_deepseek = self.persist && keys::has_key("DEEPSEEK_API_KEY");
         let stt_spec = effective_stt_spec(
             &self.settings.stt_provider,
             &self.settings.provider,
             &self.settings.custom_base_url,
             has_openai,
             has_gemini,
+            has_deepseek,
         );
         if let Some(stt_acc) = stt_key_account(&stt_spec)
             && !accounts.contains(&stt_acc)
         {
             accounts.push(stt_acc);
         }
+        if !accounts.contains(&"STT_API_KEY") {
+            accounts.push("STT_API_KEY");
+        }
         let key_map: BTreeMap<String, String> = keys::keys_for(&accounts);
         let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
         extra_env.insert("FREEFALL_STT".into(), stt_spec);
+        let stt_url = self.settings.stt_base_url.trim();
+        if !stt_url.is_empty() && is_valid_custom_base_url(stt_url) {
+            extra_env.insert("FREEFALL_STT_BASE_URL".into(), stt_url.to_string());
+        }
         let custom_url = self.settings.custom_base_url.trim();
         if is_custom_provider(&self.settings.provider) {
             if custom_url.is_empty() || !is_valid_custom_base_url(custom_url) {

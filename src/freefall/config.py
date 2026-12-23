@@ -26,7 +26,9 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
+    "deepseek": ["DEEPSEEK_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    "stt": ["STT_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
@@ -39,6 +41,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "anthropic": "https://api.anthropic.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
+    "deepseek": "https://api.deepseek.com/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -63,7 +66,7 @@ CONFIG_PATHS = [
 # --config path keep full trust; environment variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
-    "pointer", "dexter_url", "dexter_allow_cleartext",
+    "pointer", "dexter_url", "dexter_allow_cleartext", "stt_base_url",
 })
 
 
@@ -152,6 +155,7 @@ class Config:
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"
+    stt_base_url: str = ""  # optional independent override (FREEFALL_STT_BASE_URL)
     partial_every_s: float = 1.0
 
     # live mode (README: Live mode)
@@ -188,6 +192,16 @@ class Config:
         if url:
             check_base_url(vendor, url)
         return url
+
+    def stt_url(self, vendor: str) -> str:
+        override = (self.stt_base_url or "").strip().rstrip("/")
+        if override:
+            check_base_url("stt", override)
+            return override
+        return self.base_url(vendor)
+
+    def stt_api_key(self, vendor: str) -> str | None:
+        return self.api_key("stt") or self.api_key(vendor)
 
     def set_key_env(self, vendor: str, env_name: str) -> None:
         from .redact import remember_env

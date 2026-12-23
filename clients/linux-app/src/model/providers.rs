@@ -7,15 +7,18 @@ pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const DEFAULT_LIVE_PROVIDER: &str = "gemini-live:gemini-4-live";
 pub const DEFAULT_STT_PROVIDER: &str = "openai:gpt-4o-mini-transcribe";
 pub const GEMINI_STT_PROVIDER: &str = "gemini:gemini-3.5-flash-lite";
+pub const DEEPSEEK_STT_PROVIDER: &str = "deepseek:asr";
 pub const CUSTOM_STT_PROVIDER: &str = "openai-compatible:whisper-1";
 pub const APP_VERSION: &str = "0.2.0";
 
-pub const API_KEY_ACCOUNTS: [&str; 5] = [
+pub const API_KEY_ACCOUNTS: [&str; 7] = [
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
     "OPENAI_COMPATIBLE_API_KEY",
+    "STT_API_KEY",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +31,7 @@ pub struct Provider {
     pub key_hint: &'static str,
 }
 
-pub const PROVIDERS: [Provider; 7] = [
+pub const PROVIDERS: [Provider; 8] = [
     Provider {
         name: "OpenRouter",
         vendor: "openrouter",
@@ -60,6 +63,14 @@ pub const PROVIDERS: [Provider; 7] = [
         default_model: "gemini-3.1-flash-lite",
         scripted: false,
         key_hint: "aistudio.google.com/apikey",
+    },
+    Provider {
+        name: "DeepSeek",
+        vendor: "deepseek",
+        key_account: Some("DEEPSEEK_API_KEY"),
+        default_model: "deepseek-flash",
+        scripted: false,
+        key_hint: "platform.deepseek.com/api_keys (vision + STT via /v1/tools/asr)",
     },
     Provider {
         name: "Custom",
@@ -148,21 +159,32 @@ pub fn live_vendor(live_provider: &str) -> &str {
 }
 
 /// Resolve the effective speech-to-text spec (`<vendor>:<model>`) for push-to-talk.
-/// When `saved_stt` is blank ("Auto"), picks OpenAI if its key is saved, else Gemini
-/// if its key is saved, else `openai-compatible:whisper-1` when using a Custom endpoint.
+/// When `saved_stt` is blank ("Auto"), prefers the active provider's native STT if its
+/// key is saved (DeepSeek / Gemini), else OpenAI -> DeepSeek -> Gemini -> Custom.
 pub fn effective_stt_spec(
     saved_stt: &str,
     provider_name: &str,
     custom_base_url: &str,
     has_openai_key: bool,
     has_gemini_key: bool,
+    has_deepseek_key: bool,
 ) -> String {
     let trimmed = saved_stt.trim();
     if !trimmed.is_empty() && trimmed.contains(':') {
         return trimmed.to_string();
     }
+    let active_vendor = provider_named(provider_name).vendor;
+    if active_vendor == "deepseek" && has_deepseek_key {
+        return DEEPSEEK_STT_PROVIDER.to_string();
+    }
+    if active_vendor == "gemini" && has_gemini_key {
+        return GEMINI_STT_PROVIDER.to_string();
+    }
     if has_openai_key {
         return DEFAULT_STT_PROVIDER.to_string();
+    }
+    if has_deepseek_key {
+        return DEEPSEEK_STT_PROVIDER.to_string();
     }
     if has_gemini_key {
         return GEMINI_STT_PROVIDER.to_string();
@@ -200,6 +222,7 @@ pub fn stt_key_account(stt_spec: &str) -> Option<&'static str> {
     match vendor.as_str() {
         "openai" => Some("OPENAI_API_KEY"),
         "gemini" => Some("GEMINI_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
         "openai-compatible" => Some("OPENAI_COMPATIBLE_API_KEY"),
         _ => None,
     }
@@ -499,20 +522,25 @@ mod tests {
         assert!(is_cleartext_remote_base_url("http://192.168.1.50:8000/v1"));
 
         assert_eq!(
-            effective_stt_spec("", "OpenAI", "", true, false),
+            effective_stt_spec("", "OpenAI", "", true, false, false),
             DEFAULT_STT_PROVIDER
         );
         assert_eq!(
-            effective_stt_spec("", "Gemini", "", false, true),
+            effective_stt_spec("", "Gemini", "", false, true, false),
             GEMINI_STT_PROVIDER
         );
         assert_eq!(
-            effective_stt_spec("", "Custom", "https://api.example.com/v1", false, false),
+            effective_stt_spec("", "DeepSeek", "", true, false, true),
+            DEEPSEEK_STT_PROVIDER
+        );
+        assert_eq!(
+            effective_stt_spec("", "Custom", "https://api.example.com/v1", false, false, false),
             CUSTOM_STT_PROVIDER
         );
         assert_eq!(
-            effective_stt_spec("openai-compatible:SenseVoiceSmall", "OpenAI", "", true, true),
+            effective_stt_spec("openai-compatible:SenseVoiceSmall", "OpenAI", "", true, true, true),
             "openai-compatible:SenseVoiceSmall"
         );
+        assert_eq!(stt_key_account(DEEPSEEK_STT_PROVIDER), Some("DEEPSEEK_API_KEY"));
     }
 }

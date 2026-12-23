@@ -3,9 +3,9 @@
 use crate::components::{self, SidebarIconKind};
 use crate::keys::{self, KeyDraft};
 use crate::model::providers::{
-    API_KEY_ACCOUNTS, APP_VERSION, CUSTOM_STT_PROVIDER, DEFAULT_STT_PROVIDER, GEMINI_STT_PROVIDER,
-    PROVIDERS, is_cleartext_remote_base_url, is_custom_provider, is_valid_custom_base_url,
-    provider_named,
+    API_KEY_ACCOUNTS, APP_VERSION, CUSTOM_STT_PROVIDER, DEEPSEEK_STT_PROVIDER,
+    DEFAULT_STT_PROVIDER, GEMINI_STT_PROVIDER, PROVIDERS, is_cleartext_remote_base_url,
+    is_custom_provider, is_valid_custom_base_url, provider_named,
 };
 use crate::model::settings::{CaptureMode, PointerTolerance, VoiceEngine};
 use crate::permissions::{PermissionPane, open_permission_settings};
@@ -69,6 +69,7 @@ pub struct SettingsUiState {
     pub pane: SettingsPane,
     pub selected_key_account: String,
     pub key_draft: KeyDraft,
+    pub stt_key_draft: KeyDraft,
 }
 
 impl Default for SettingsUiState {
@@ -77,6 +78,7 @@ impl Default for SettingsUiState {
             pane: SettingsPane::General,
             selected_key_account: "OPENAI_API_KEY".to_string(),
             key_draft: KeyDraft::default(),
+            stt_key_draft: KeyDraft::default(),
         }
     }
 }
@@ -175,7 +177,7 @@ pub fn show_settings(
                                     show_safety_section(ui, state, pal);
                                     show_brain_section(ui, ui_state, state, pal);
                                 }
-                                SettingsPane::Voice => show_voice_pane(ui, state, pal),
+                                SettingsPane::Voice => show_voice_pane(ui, ui_state, state, pal),
                                 SettingsPane::Models => {
                                     show_brain_section(ui, ui_state, state, pal);
                                     show_api_keys_section(ui, ui_state, state, pal);
@@ -626,7 +628,12 @@ fn show_api_keys_section(
     });
 }
 
-fn show_voice_pane(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
+fn show_voice_pane(
+    ui: &mut Ui,
+    ui_state: &mut SettingsUiState,
+    state: &mut AppState,
+    pal: &Palette,
+) {
     form_card(ui, "Voice", pal, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Microphone").font(t::body()).color(pal.ink));
@@ -686,6 +693,7 @@ fn show_voice_pane(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
                 ("Auto", ""),
                 ("OpenAI", DEFAULT_STT_PROVIDER),
                 ("Gemini", GEMINI_STT_PROVIDER),
+                ("DeepSeek", DEEPSEEK_STT_PROVIDER),
                 ("Custom", CUSTOM_STT_PROVIDER),
             ] {
                 ui.add_space(4.0);
@@ -695,9 +703,126 @@ fn show_voice_pane(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
                 }
             }
         });
+
+        components::divider(ui, pal);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("STT Base URL")
+                    .font(t::body())
+                    .color(pal.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let trimmed = state.settings.stt_base_url.trim();
+                let can_apply = trimmed.is_empty() || is_valid_custom_base_url(trimmed);
+                if components::secondary_button(ui, "Apply", can_apply, pal).clicked() {
+                    state.brain_settings_changed();
+                }
+                let url_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.stt_base_url)
+                        .font(t::mono())
+                        .hint_text("Optional override, e.g. https://api.deepseek.com/v1")
+                        .desired_width(240.0),
+                );
+                if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_apply {
+                    state.brain_settings_changed();
+                } else if url_resp.changed() {
+                    state.save_settings();
+                }
+            });
+        });
+        let stt_url_trimmed = state.settings.stt_base_url.trim();
+        if !stt_url_trimmed.is_empty() && !is_valid_custom_base_url(stt_url_trimmed) {
+            ui.label(
+                RichText::new("Enter a valid http:// or https:// URL without credentials.")
+                    .font(t::caption())
+                    .color(pal.cutaway),
+            );
+        } else if is_cleartext_remote_base_url(stt_url_trimmed) {
+            ui.label(
+                RichText::new("Use https:// for remote hosts (plain http:// is allowed for localhost only).")
+                    .font(t::caption())
+                    .color(pal.hold),
+            );
+        }
+
+        components::divider(ui, pal);
+
+        let stt_key_saved = state.persist && keys::has_key("STT_API_KEY");
+        if stt_key_saved && !ui_state.stt_key_draft.replacing {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("STT API key")
+                        .font(t::body())
+                        .color(pal.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if components::secondary_button(ui, "Clear", true, pal).clicked() {
+                        let _ = keys::delete_key("STT_API_KEY");
+                        ui_state.stt_key_draft.reset();
+                        state.brain_settings_changed();
+                    }
+                    ui.add_space(4.0);
+                    if components::secondary_button(ui, "Replace", true, pal).clicked() {
+                        ui_state.stt_key_draft.begin_replacement();
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Saved in keyring")
+                            .font(t::callout())
+                            .color(pal.ink2),
+                    );
+                });
+            });
+        } else {
+            let mut do_save = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("STT API key")
+                        .font(t::body())
+                        .color(pal.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if components::secondary_button(
+                        ui,
+                        "Save",
+                        ui_state.stt_key_draft.can_save(),
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        do_save = true;
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.stt_key_draft.value)
+                            .password(true)
+                            .hint_text("Optional override (uses provider key if blank)")
+                            .desired_width(240.0),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        do_save = true;
+                    }
+                });
+            });
+            if do_save
+                && ui_state
+                    .stt_key_draft
+                    .save_with(|v| keys::save_key("STT_API_KEY", v))
+            {
+                state.brain_settings_changed();
+            }
+            if ui_state.stt_key_draft.save_failed {
+                ui.label(
+                    RichText::new("Could not save STT_API_KEY to keyring. Try again.")
+                        .font(t::caption())
+                        .color(pal.cutaway),
+                );
+            }
+        }
+
         ui.label(
             RichText::new(
-                "Auto uses OpenAI if its key is saved, else Gemini, else your Custom Base URL (/v1/audio/transcriptions).",
+                "Auto picks DeepSeek/Gemini if active, else OpenAI -> DeepSeek -> Gemini -> Custom. Leave Base URL & API key blank to reuse your provider's settings.",
             )
             .font(t::callout())
             .color(pal.ink2),

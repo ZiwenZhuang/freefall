@@ -13,6 +13,7 @@ pub fn company(vendor: &str) -> Option<&'static str> {
         "openai" | "openai-realtime" | "realtime" => Some("OpenAI"),
         "anthropic" => Some("Anthropic"),
         "gemini" | "gemini-live" | "gemini-computer-use" => Some("Google"),
+        "deepseek" => Some("DeepSeek"),
         "dashscope" | "qwen" | "qwen-omni" => Some("Alibaba Cloud"),
         _ => None,
     }

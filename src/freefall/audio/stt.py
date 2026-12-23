@@ -1,9 +1,11 @@
 """Pluggable speech-to-text. Specs:
 
-  openai:<model>      OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
-  groq:<model>        any OpenAI-compatible transcription endpoint via base_urls
-  gemini:<model>      Google Gemini generateContent with inline WAV audio
-  fake:<text>         returns fixed text (tests)
+  openai:<model>             OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
+  openai-compatible:<model>  Any OpenAI-compatible /audio/transcriptions endpoint
+  groq:<model>               Groq / OpenAI-compatible transcription endpoint via base_urls
+  gemini:<model>             Google Gemini generateContent with inline WAV audio
+  deepseek:<model>           DeepSeek /v1/tools/asr (e.g. deepseek:asr)
+  fake:<text>                returns fixed text (tests)
 """
 from __future__ import annotations
 
@@ -116,6 +118,36 @@ class GeminiTranscription:
         return "".join(parts).strip()
 
 
+class DeepSeekTranscription:
+    """DeepSeek ASR tool endpoint: POST <base_url>/tools/asr (multipart WAV)."""
+
+    def __init__(self, model: str, api_key: str | None, base_url: str):
+        self.model = model or "asr"
+        self.name = f"deepseek:{self.model}"
+        self._key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.last_ms = 0.0
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        allow_no_key = _is_loopback(urlsplit(self.base_url).hostname)
+        if not self._key and not allow_no_key:
+            raise RuntimeError(f"no API key for STT {self.name}")
+        headers = {"authorization": f"Bearer {self._key}"} if self._key else {}
+        t0 = time.perf_counter()
+        resp = await client(self.base_url).post(
+            f"{self.base_url}/tools/asr",
+            headers=headers,
+            files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
+            timeout=httpx.Timeout(30.0),
+        )
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}"
+            )
+        return (resp.json().get("text") or "").strip()
+
+
 class FakeSTT:
     def __init__(self, text: str = ""):
         self.text = text
@@ -136,7 +168,15 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "fake":
         return FakeSTT(model)
     if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor)
+        return OpenAITranscription(
+            model, config.stt_api_key(vendor), config.stt_url(vendor), vendor
+        )
     if vendor == "gemini":
-        return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"))
+        return GeminiTranscription(
+            model, config.stt_api_key("gemini"), config.stt_url("gemini")
+        )
+    if vendor == "deepseek":
+        return DeepSeekTranscription(
+            model, config.stt_api_key("deepseek"), config.stt_url("deepseek")
+        )
     raise ValueError(f"unknown STT {spec!r}")
