@@ -2,7 +2,7 @@
 //!
 //! Uses "this computer" on Linux where macOS says "this Mac".
 
-use crate::model::providers::{live_vendor, provider_named};
+use crate::model::providers::{custom_url_external_host, live_vendor, provider_named};
 use crate::model::settings::CaptureMode;
 
 pub const PRIVATE_MODE_HINT: &str = "Private mode sends only the windows of one app you pick.";
@@ -52,6 +52,7 @@ pub fn planner_name(vendor: &str, model: &str) -> Option<String> {
 pub fn recipients(
     provider_name: &str,
     model: &str,
+    custom_base_url: Option<&str>,
     live_provider: Option<&str>,
     openai_key: bool,
 ) -> Vec<String> {
@@ -69,6 +70,10 @@ pub fn recipients(
     };
     if let Some(name) = planner_name(p.vendor, m) {
         push(name);
+    } else if p.vendor == "openai-compatible"
+        && let Some(host) = custom_base_url.and_then(custom_url_external_host)
+    {
+        push(host);
     }
     if let Some(lp) = live_provider
         && let Some(c) = company(live_vendor(lp))
@@ -184,10 +189,18 @@ mod tests {
         );
         assert_eq!(planner_name("ollama", "qwen2.5vl:7b"), None);
         assert_eq!(
-            recipients("OpenAI", "gpt-6-luna", Some("gemini-live:gemini-4-live"), true),
+            recipients("OpenAI", "gpt-6-luna", None, Some("gemini-live:gemini-4-live"), true),
             vec!["OpenAI", "Google"]
         );
-        assert_eq!(recipients("Demo", "demo", None, false), Vec::<String>::new());
+        assert_eq!(recipients("Demo", "demo", None, None, false), Vec::<String>::new());
+        assert_eq!(
+            recipients("Custom", "my-model", Some("https://api.example.com/v1"), None, false),
+            vec!["api.example.com"]
+        );
+        assert_eq!(
+            recipients("Custom", "my-model", Some("http://localhost:8000/v1"), None, false),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

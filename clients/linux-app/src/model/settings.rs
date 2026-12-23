@@ -158,6 +158,8 @@ pub struct AppSettings {
     pub brain_url: String,
     pub provider: String,
     pub model: String,
+    #[serde(rename = "customBaseURL")]
+    pub custom_base_url: String,
     #[serde(rename = "driveConsent")]
     pub drive_consent: bool,
     #[serde(rename = "confirmRisky")]
@@ -200,6 +202,7 @@ impl Default for AppSettings {
             brain_url: DEFAULT_BRAIN_URL.to_string(),
             provider: "OpenAI".to_string(),
             model: "gpt-6-luna".to_string(),
+            custom_base_url: String::new(),
             drive_consent: false,
             confirm_risky: true,
             countdown: 3,

@@ -46,9 +46,14 @@ pub fn serve_args(host: &str, port: u16, provider_spec: &str) -> Vec<String> {
 }
 
 /// Build the extra environment variables for the spawned brain process.
-/// Non-empty keys are passed in, plus `FREEFALL_APP_KEYS`, `FREEFALL_EXIT_WITH_APP=1`,
-/// and `PYTHONUNBUFFERED=1`.
-pub fn build_child_env(keys: &BTreeMap<String, String>) -> Vec<(String, String)> {
+/// Non-empty secret `keys` are passed in and listed in `FREEFALL_APP_KEYS`;
+/// non-empty `extra_env` entries (e.g. `FREEFALL_OPENAI_COMPATIBLE_BASE_URL`)
+/// are passed directly without being added to `FREEFALL_APP_KEYS`.
+/// Always includes `FREEFALL_EXIT_WITH_APP=1` and `PYTHONUNBUFFERED=1`.
+pub fn build_child_env(
+    keys: &BTreeMap<String, String>,
+    extra_env: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
     let mut non_empty: Vec<(&String, &String)> = keys
         .iter()
         .filter(|(_, v)| !v.trim().is_empty())
@@ -61,13 +66,23 @@ pub fn build_child_env(keys: &BTreeMap<String, String>) -> Vec<(String, String)>
         .collect();
     let names: Vec<&str> = non_empty.iter().map(|(k, _)| k.as_str()).collect();
     env.push(("FREEFALL_APP_KEYS".into(), names.join(",")));
+    for (k, v) in extra_env {
+        if !v.trim().is_empty() {
+            env.push((k.clone(), v.trim().to_string()));
+        }
+    }
     env.push(("FREEFALL_EXIT_WITH_APP".into(), "1".into()));
     env.push(("PYTHONUNBUFFERED".into(), "1".into()));
     env
 }
 
-/// Stable fingerprint of `(spec, keys)` so changing model or keys restarts our brain.
-pub fn key_fingerprint(spec: &str, keys: &BTreeMap<String, String>) -> String {
+/// Stable fingerprint of `(spec, keys, extra_env)` so changing model, keys, or
+/// custom base URL restarts our brain.
+pub fn key_fingerprint(
+    spec: &str,
+    keys: &BTreeMap<String, String>,
+    extra_env: &BTreeMap<String, String>,
+) -> String {
     // Simple deterministic FNV-1a 64-bit hash over spec + sorted key/value pairs.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -83,6 +98,14 @@ pub fn key_fingerprint(spec: &str, keys: &BTreeMap<String, String>) -> String {
         if !v.trim().is_empty() {
             mix(k.as_bytes());
             mix(v.as_bytes());
+        }
+    }
+    mix(b"--extra--");
+    for (k, v) in extra_env {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            mix(k.as_bytes());
+            mix(trimmed.as_bytes());
         }
     }
     format!("{h:016x}")
@@ -338,11 +361,12 @@ impl BrainProcess {
         url: &str,
         provider_spec: &str,
         keys: &BTreeMap<String, String>,
+        extra_env: &BTreeMap<String, String>,
     ) -> EnsureOutcome {
         let Some((host, port)) = local_endpoint(url) else {
             return EnsureOutcome::AlreadyRunning;
         };
-        let fp = key_fingerprint(provider_spec, keys);
+        let fp = key_fingerprint(provider_spec, keys, extra_env);
         if self.is_running() && self.fingerprint.as_deref() != Some(&fp) {
             self.stop();
         }
@@ -382,7 +406,7 @@ impl BrainProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
-        for (k, v) in build_child_env(keys) {
+        for (k, v) in build_child_env(keys, extra_env) {
             cmd.env(k, v);
         }
 
@@ -479,8 +503,14 @@ mod tests {
         keys.insert("OPENAI_API_KEY".into(), "sk-1234567890".into());
         keys.insert("EMPTY_KEY".into(), "   ".into());
         keys.insert("ANTHROPIC_API_KEY".into(), "sk-ant-abcdef123".into());
-        let env = build_child_env(&keys);
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "FREEFALL_OPENAI_COMPATIBLE_BASE_URL".into(),
+            "https://api.example.com/v1".into(),
+        );
+        let env = build_child_env(&keys, &extra);
         assert!(env.iter().any(|(k, v)| k == "FREEFALL_APP_KEYS" && v == "ANTHROPIC_API_KEY,OPENAI_API_KEY"));
+        assert!(env.iter().any(|(k, v)| k == "FREEFALL_OPENAI_COMPATIBLE_BASE_URL" && v == "https://api.example.com/v1"));
         assert!(env.iter().any(|(k, v)| k == "FREEFALL_EXIT_WITH_APP" && v == "1"));
         assert!(env.iter().any(|(k, v)| k == "PYTHONUNBUFFERED" && v == "1"));
         assert!(!env.iter().any(|(k, _)| k == "EMPTY_KEY"));
@@ -511,8 +541,24 @@ mod tests {
         k1.insert("OPENAI_API_KEY".into(), "sk-aaa".into());
         let mut k2 = BTreeMap::new();
         k2.insert("OPENAI_API_KEY".into(), "sk-bbb".into());
-        assert_ne!(key_fingerprint("openai:gpt-6-luna", &k1), key_fingerprint("openai:gpt-6-luna", &k2));
-        assert_ne!(key_fingerprint("openai:gpt-6-luna", &k1), key_fingerprint("fake:demo", &k1));
+        let e1 = BTreeMap::new();
+        let mut e2 = BTreeMap::new();
+        e2.insert(
+            "FREEFALL_OPENAI_COMPATIBLE_BASE_URL".into(),
+            "https://api.example.com/v1".into(),
+        );
+        assert_ne!(
+            key_fingerprint("openai:gpt-6-luna", &k1, &e1),
+            key_fingerprint("openai:gpt-6-luna", &k2, &e1)
+        );
+        assert_ne!(
+            key_fingerprint("openai:gpt-6-luna", &k1, &e1),
+            key_fingerprint("fake:demo", &k1, &e1)
+        );
+        assert_ne!(
+            key_fingerprint("openai-compatible:m", &k1, &e1),
+            key_fingerprint("openai-compatible:m", &k1, &e2)
+        );
     }
 
     #[test]

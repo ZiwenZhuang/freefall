@@ -3,7 +3,10 @@
 use crate::components;
 use crate::keys::{self, KeyDraft};
 use crate::model::buddy::BuddyState;
-use crate::model::providers::{PROVIDERS, provider_named};
+use crate::model::providers::{
+    PROVIDERS, is_cleartext_remote_base_url, is_custom_provider, is_valid_custom_base_url,
+    provider_named,
+};
 use crate::overlay::paint::paint_buddy;
 use crate::permissions::{PermissionAdvance, PermissionPane, open_permission_settings};
 use crate::screens::share::show_share_consent;
@@ -378,7 +381,42 @@ fn show_model_page(
             state.save_settings();
         }
     });
-    ui.add_space(8.0);
+    let is_custom = is_custom_provider(&state.settings.provider);
+    ui.add_space(if is_custom { 6.0 } else { 8.0 });
+
+    // Base URL row for Custom (OpenAI-compatible) provider
+    if is_custom {
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.settings.custom_base_url)
+                    .font(t::mono())
+                    .hint_text("Base URL, e.g. https://api.example.com/v1")
+                    .desired_width(398.0),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                state.brain_settings_changed();
+            } else if resp.changed() {
+                state.save_settings();
+            }
+        });
+        let trimmed = state.settings.custom_base_url.trim();
+        if !trimmed.is_empty() && !is_valid_custom_base_url(trimmed) {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Enter a valid http:// or https:// URL without credentials.")
+                    .font(t::caption())
+                    .color(pal.cutaway),
+            );
+        } else if is_cleartext_remote_base_url(trimmed) {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Use https:// for remote hosts (plain http:// is localhost only).")
+                    .font(t::caption())
+                    .color(pal.hold),
+            );
+        }
+        ui.add_space(6.0);
+    }
 
     // Key row (if provider needs a key account)
     if let Some(account) = prov.key_account {

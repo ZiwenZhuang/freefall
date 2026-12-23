@@ -7,11 +7,12 @@ pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const DEFAULT_LIVE_PROVIDER: &str = "gemini-live:gemini-4-live";
 pub const APP_VERSION: &str = "0.2.0";
 
-pub const API_KEY_ACCOUNTS: [&str; 4] = [
+pub const API_KEY_ACCOUNTS: [&str; 5] = [
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +25,7 @@ pub struct Provider {
     pub key_hint: &'static str,
 }
 
-pub const PROVIDERS: [Provider; 6] = [
+pub const PROVIDERS: [Provider; 7] = [
     Provider {
         name: "OpenRouter",
         vendor: "openrouter",
@@ -58,6 +59,14 @@ pub const PROVIDERS: [Provider; 6] = [
         key_hint: "aistudio.google.com/apikey",
     },
     Provider {
+        name: "Custom",
+        vendor: "openai-compatible",
+        key_account: Some("OPENAI_COMPATIBLE_API_KEY"),
+        default_model: "gpt-4o-mini",
+        scripted: false,
+        key_hint: "OpenAI-compatible /v1/chat/completions endpoint; key optional for local",
+    },
+    Provider {
         name: "Local",
         vendor: "ollama",
         key_account: None,
@@ -74,6 +83,10 @@ pub const PROVIDERS: [Provider; 6] = [
         key_hint: "A scripted model for a first look: no key, no network",
     },
 ];
+
+pub fn is_custom_provider(name: &str) -> bool {
+    provider_named(name).vendor == "openai-compatible"
+}
 
 /// Case-insensitive lookup by display name (or vendor); unknown falls back to OpenRouter.
 pub fn provider_named(name: &str) -> &'static Provider {
@@ -247,6 +260,93 @@ pub fn local_endpoint(raw: &str) -> Option<(String, u16)> {
     Some((bind_host, port))
 }
 
+/// Parse and validate a custom OpenAI-compatible HTTP(S) base URL.
+/// Returns `(scheme, host)` when valid (`http://` or `https://`, non-empty host,
+/// no credentials, no whitespace or fragment, valid port if specified).
+pub fn parse_http_base_url(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('#') || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = if let Some(r) = s.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", s.strip_prefix("http://")?)
+    };
+    let authority = match rest.find(['/', '?']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port_str = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (host, port_str)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(ps) = port_str {
+        if ps.is_empty() || !ps.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n: u32 = ps.parse().ok()?;
+        if n == 0 || n > 65535 {
+            return None;
+        }
+    }
+    Some((scheme.to_string(), host.to_string()))
+}
+
+pub fn is_valid_custom_base_url(raw: &str) -> bool {
+    parse_http_base_url(raw).is_some()
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// If `raw` is a valid custom base URL pointing off this computer, returns its host.
+pub fn custom_url_external_host(raw: &str) -> Option<String> {
+    let (_scheme, host) = parse_http_base_url(raw)?;
+    if is_loopback_host(&host) {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// True when `raw` uses cleartext `http://` to a non-loopback host (which the brain
+/// refuses unless `FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1`).
+pub fn is_cleartext_remote_base_url(raw: &str) -> bool {
+    let Some((scheme, host)) = parse_http_base_url(raw) else {
+        return false;
+    };
+    scheme == "http" && !is_loopback_host(&host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +426,37 @@ mod tests {
             live_provider_for_app("openai-realtime:gpt-realtime"),
             "openai-realtime:gpt-realtime"
         );
+    }
+
+    #[test]
+    fn custom_provider_and_base_url_validation() {
+        assert!(is_custom_provider("Custom"));
+        assert!(is_custom_provider("openai-compatible"));
+        assert!(!is_custom_provider("OpenAI"));
+        assert_eq!(
+            spec("Custom", "deepseek-chat"),
+            "openai-compatible:deepseek-chat"
+        );
+        assert_eq!(
+            key_accounts_for_brain("Custom", "gemini-live:gemini-4-live"),
+            vec!["OPENAI_COMPATIBLE_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"]
+        );
+
+        assert!(is_valid_custom_base_url("https://api.example.com/v1"));
+        assert!(is_valid_custom_base_url("http://localhost:8000/v1"));
+        assert!(is_valid_custom_base_url("http://127.0.0.1:11434/v1"));
+        assert!(!is_valid_custom_base_url(""));
+        assert!(!is_valid_custom_base_url("ws://localhost:8000/v1"));
+        assert!(!is_valid_custom_base_url("https://user:pass@api.example.com/v1"));
+        assert!(!is_valid_custom_base_url("https://api.example.com:99999/v1"));
+
+        assert_eq!(
+            custom_url_external_host("https://api.deepseek.com/v1").as_deref(),
+            Some("api.deepseek.com")
+        );
+        assert_eq!(custom_url_external_host("http://127.0.0.1:8000/v1"), None);
+        assert!(!is_cleartext_remote_base_url("http://localhost:8000/v1"));
+        assert!(!is_cleartext_remote_base_url("https://api.example.com/v1"));
+        assert!(is_cleartext_remote_base_url("http://192.168.1.50:8000/v1"));
     }
 }

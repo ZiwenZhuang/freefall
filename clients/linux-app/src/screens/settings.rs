@@ -2,7 +2,10 @@
 
 use crate::components::{self, SidebarIconKind};
 use crate::keys::{self, KeyDraft};
-use crate::model::providers::{API_KEY_ACCOUNTS, APP_VERSION, PROVIDERS, provider_named};
+use crate::model::providers::{
+    API_KEY_ACCOUNTS, APP_VERSION, PROVIDERS, is_cleartext_remote_base_url, is_custom_provider,
+    is_valid_custom_base_url, provider_named,
+};
 use crate::model::settings::{CaptureMode, PointerTolerance, VoiceEngine};
 use crate::permissions::{PermissionPane, open_permission_settings};
 use crate::shapes;
@@ -169,11 +172,11 @@ pub fn show_settings(
                                 SettingsPane::General => {
                                     show_behaviour_section(ui, state, pal);
                                     show_safety_section(ui, state, pal);
-                                    show_brain_section(ui, state, pal);
+                                    show_brain_section(ui, ui_state, state, pal);
                                 }
                                 SettingsPane::Voice => show_voice_pane(ui, state, pal),
                                 SettingsPane::Models => {
-                                    show_brain_section(ui, state, pal);
+                                    show_brain_section(ui, ui_state, state, pal);
                                     show_api_keys_section(ui, ui_state, state, pal);
                                 }
                                 SettingsPane::Safety => show_safety_section(ui, state, pal),
@@ -388,7 +391,12 @@ fn show_safety_section(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
     });
 }
 
-fn show_brain_section(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
+fn show_brain_section(
+    ui: &mut Ui,
+    ui_state: &mut SettingsUiState,
+    state: &mut AppState,
+    pal: &Palette,
+) {
     form_card(ui, "Brain", pal, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Brain").font(t::body()).color(pal.ink));
@@ -464,12 +472,67 @@ fn show_brain_section(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
                             if ui.selectable_label(p.name == cur.name, p.name).clicked() {
                                 state.settings.provider = p.name.to_string();
                                 state.settings.model = p.default_model.to_string();
+                                if let Some(acc) = p.key_account {
+                                    ui_state.selected_key_account = acc.to_string();
+                                    ui_state.key_draft.reset();
+                                }
                                 state.brain_settings_changed();
                             }
                         }
                     });
             });
         });
+
+        if is_custom_provider(&state.settings.provider) {
+            components::divider(ui, pal);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Base URL")
+                        .font(t::body())
+                        .color(pal.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let trimmed = state.settings.custom_base_url.trim();
+                    let can_apply = is_valid_custom_base_url(trimmed);
+                    if components::secondary_button(ui, "Apply", can_apply, pal).clicked() {
+                        state.brain_settings_changed();
+                    }
+                    let url_resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.settings.custom_base_url)
+                            .font(t::mono())
+                            .hint_text("https://api.example.com/v1")
+                            .desired_width(240.0),
+                    );
+                    if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_apply {
+                        state.brain_settings_changed();
+                    } else if url_resp.changed() {
+                        state.save_settings();
+                    }
+                });
+            });
+
+            let trimmed = state.settings.custom_base_url.trim();
+            if !trimmed.is_empty() && !is_valid_custom_base_url(trimmed) {
+                ui.label(
+                    RichText::new("Enter a valid http:// or https:// URL without credentials.")
+                        .font(t::caption())
+                        .color(pal.cutaway),
+                );
+            } else if is_cleartext_remote_base_url(trimmed) {
+                ui.label(
+                    RichText::new("Use https:// for remote hosts (plain http:// is allowed for localhost only).")
+                        .font(t::caption())
+                        .color(pal.hold),
+                );
+            } else {
+                ui.label(
+                    RichText::new("OpenAI-compatible /v1/chat/completions endpoint. Save an optional API key below under OPENAI_COMPATIBLE_API_KEY.")
+                        .font(t::callout())
+                        .color(pal.ink2),
+                );
+            }
+        }
     });
 }
 
@@ -484,7 +547,7 @@ fn show_api_keys_section(
             ui.label(RichText::new("Key").font(t::body()).color(pal.ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("settings_key_account")
-                    .width(210.0)
+                    .width(245.0)
                     .selected_text(RichText::new(&ui_state.selected_key_account).font(t::mono()))
                     .show_ui(ui, |ui| {
                         for &acc in &API_KEY_ACCOUNTS {

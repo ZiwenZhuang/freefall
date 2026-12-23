@@ -11,8 +11,9 @@ use crate::model::disclosure;
 use crate::model::format::now_unix_secs;
 use crate::model::history::{Step, StepStatus, TaskRecord, load_history, save_history};
 use crate::model::providers::{
-    effective_mode, is_valid_brain_url, key_accounts_for_brain, live_provider_for_app,
-    local_endpoint, provider_named, spec,
+    effective_mode, is_cleartext_remote_base_url, is_custom_provider, is_valid_brain_url,
+    is_valid_custom_base_url, key_accounts_for_brain, live_provider_for_app, local_endpoint,
+    provider_named, spec,
 };
 use crate::model::settings::{
     AppSettings, CaptureMode, InputMode, PointerTolerance, history_path, settings_path,
@@ -513,6 +514,9 @@ impl AppState {
     }
 
     pub fn has_provider_key(&self) -> bool {
+        if is_custom_provider(&self.settings.provider) {
+            return is_valid_custom_base_url(&self.settings.custom_base_url);
+        }
         match provider_named(&self.settings.provider).key_account {
             None => true,
             Some(acc) => self.persist && keys::has_key(acc),
@@ -521,6 +525,22 @@ impl AppState {
 
     pub fn missing_key(&self) -> Option<String> {
         let p = provider_named(&self.settings.provider);
+        if p.vendor == "openai-compatible" {
+            let url = self.settings.custom_base_url.trim();
+            if url.is_empty() || !is_valid_custom_base_url(url) {
+                return Some(
+                    "Custom needs a Base URL (for example https://api.example.com/v1). Set it in Settings > Models."
+                        .to_string(),
+                );
+            }
+            if is_cleartext_remote_base_url(url) {
+                return Some(
+                    "Custom Base URL uses plain http:// to a remote host; use https:// (or localhost)."
+                        .to_string(),
+                );
+            }
+            return None;
+        }
         let acc = p.key_account?;
         if self.persist && keys::has_key(acc) {
             None
@@ -538,6 +558,7 @@ impl AppState {
         disclosure::recipients(
             &self.settings.provider,
             &self.settings.model,
+            Some(self.settings.custom_base_url.as_str()),
             lp.as_deref(),
             self.has_openai_key(),
         )
@@ -762,6 +783,22 @@ impl AppState {
             &live_provider_for_app(&self.settings.live_provider),
         );
         let key_map: BTreeMap<String, String> = keys::keys_for(&accounts);
+        let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+        if is_custom_provider(&self.settings.provider) {
+            let custom_url = self.settings.custom_base_url.trim();
+            if custom_url.is_empty() || !is_valid_custom_base_url(custom_url) {
+                let why = "Enter a valid http:// or https:// Base URL for Custom in Settings > Models."
+                    .to_string();
+                self.status = ConnectionStatus::Unreachable(why.clone());
+                self.brain_note = Some(why.clone());
+                self.fail_pending(&why);
+                return;
+            }
+            extra_env.insert(
+                "FREEFALL_OPENAI_COMPATIBLE_BASE_URL".into(),
+                custom_url.to_string(),
+            );
+        }
         let provider_spec = self.provider_spec();
         let brain = self.brain.clone();
         let (tx, rx) = mpsc::channel();
@@ -769,7 +806,7 @@ impl AppState {
 
         std::thread::spawn(move || {
             let outcome = if let Ok(mut b) = brain.lock() {
-                b.ensure(&url, &provider_spec, &key_map)
+                b.ensure(&url, &provider_spec, &key_map, &extra_env)
             } else {
                 EnsureOutcome::Failed("Brain lock poisoned".into())
             };
