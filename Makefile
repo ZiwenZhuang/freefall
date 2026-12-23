@@ -78,25 +78,27 @@ test-all: test-brain test-macos test-clients
 test-brain: venv
 	$(PY) -m pytest -p no:cacheprovider
 
+CARGO := $(if $(filter Linux,$(UNAME)),scripts/linux-cargo.sh,cargo)
+
 test-protocol: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py
 	app/scripts/test.sh --filter ProtocolSpecTests
-	cargo test --locked --manifest-path $(CLIENTS) -p freefall-client-core --test spec
+	$(CARGO) test --locked --manifest-path $(CLIENTS) -p freefall-client-core --test spec
 
 test-clients: venv
-	FREEFALL_PYTHON=$(abspath $(PY)) cargo test --locked --manifest-path $(CLIENTS)
+	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
 
 test-windows:
-	cargo test --locked --manifest-path $(CLIENTS) -p freefall-windows
+	$(CARGO) test --locked --manifest-path $(CLIENTS) -p freefall-windows
 
 test-linux:
-	cargo test --locked --manifest-path $(CLIENTS) -p freefall-linux
+	$(CARGO) test --locked --manifest-path $(CLIENTS) -p freefall-linux
 
 test-macos:
 	app/scripts/test.sh
 
 build-clients:
-	cargo build --locked --release --manifest-path $(CLIENTS)
+	$(CARGO) build --locked --release --manifest-path $(CLIENTS)
 
 
 # ---------------------------------------------------------------- Linux desktop (docs/linux/README.md)

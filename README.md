@@ -369,7 +369,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** Not yet. Freefall is macOS 14 or later.
+**Windows or Linux?** Linux (X11) has a dry-run preview desktop app and client — see [docs/linux/README.md](docs/linux/README.md) (`make linux-app`, `make linux-doctor`, `make linux-demo`). Windows client foundations live in [clients/](clients/README.md). Full real-input support is macOS 14 or later for now.
 
 ## Roadmap
 
