@@ -181,6 +181,8 @@ pub struct AppSettings {
     pub disclosure_accepted: bool,
     #[serde(rename = "liveProvider")]
     pub live_provider: String,
+    #[serde(rename = "sttProvider")]
+    pub stt_provider: String,
     #[serde(rename = "autoStartBrain")]
     pub auto_start_brain: bool,
     #[serde(rename = "voiceOn")]
@@ -215,6 +217,7 @@ impl Default for AppSettings {
             private_app: String::new(),
             disclosure_accepted: false,
             live_provider: DEFAULT_LIVE_PROVIDER.to_string(),
+            stt_provider: String::new(),
             auto_start_brain: true,
             voice_on: true,
             voice_engine: VoiceEngine::System,

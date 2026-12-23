@@ -15,7 +15,8 @@ from typing import Protocol
 
 import httpx
 
-from ..config import Config, split_spec
+from ..config import Config, _is_loopback, split_spec
+from urllib.parse import urlsplit
 from ..providers._http import _safe_error_text, client
 
 
@@ -44,19 +45,26 @@ class OpenAITranscription:
         self.last_ms = 0.0
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not self._key:
+        allow_no_key = (
+            self.name.startswith("openai-compatible:")
+            and _is_loopback(urlsplit(self.base_url).hostname)
+        )
+        if not self._key and not allow_no_key:
             raise RuntimeError(f"no API key for STT {self.name}")
+        headers = {"authorization": f"Bearer {self._key}"} if self._key else {}
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
-            headers={"authorization": f"Bearer {self._key}"},
+            headers=headers,
             data={"model": self.model, "response_format": "json"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
             timeout=httpx.Timeout(30.0),
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {resp.text[:200]}")
+            raise RuntimeError(
+                f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}"
+            )
         return (resp.json().get("text") or "").strip()
 
 

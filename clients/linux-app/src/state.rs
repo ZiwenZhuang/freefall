@@ -11,9 +11,9 @@ use crate::model::disclosure;
 use crate::model::format::now_unix_secs;
 use crate::model::history::{Step, StepStatus, TaskRecord, load_history, save_history};
 use crate::model::providers::{
-    effective_mode, is_cleartext_remote_base_url, is_custom_provider, is_valid_brain_url,
-    is_valid_custom_base_url, key_accounts_for_brain, live_provider_for_app, local_endpoint,
-    provider_named, spec,
+    effective_mode, effective_stt_spec, is_cleartext_remote_base_url, is_custom_provider,
+    is_valid_brain_url, is_valid_custom_base_url, key_accounts_for_brain, live_provider_for_app,
+    local_endpoint, provider_named, spec, stt_key_account,
 };
 use crate::model::settings::{
     AppSettings, CaptureMode, InputMode, PointerTolerance, history_path, settings_path,
@@ -778,14 +778,29 @@ impl AppState {
             Some("Starting the brain".to_string())
         };
 
-        let accounts = key_accounts_for_brain(
+        let mut accounts = key_accounts_for_brain(
             &self.settings.provider,
             &live_provider_for_app(&self.settings.live_provider),
         );
+        let has_openai = self.persist && keys::has_key("OPENAI_API_KEY");
+        let has_gemini = self.persist && keys::has_key("GEMINI_API_KEY");
+        let stt_spec = effective_stt_spec(
+            &self.settings.stt_provider,
+            &self.settings.provider,
+            &self.settings.custom_base_url,
+            has_openai,
+            has_gemini,
+        );
+        if let Some(stt_acc) = stt_key_account(&stt_spec)
+            && !accounts.contains(&stt_acc)
+        {
+            accounts.push(stt_acc);
+        }
         let key_map: BTreeMap<String, String> = keys::keys_for(&accounts);
         let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+        extra_env.insert("FREEFALL_STT".into(), stt_spec);
+        let custom_url = self.settings.custom_base_url.trim();
         if is_custom_provider(&self.settings.provider) {
-            let custom_url = self.settings.custom_base_url.trim();
             if custom_url.is_empty() || !is_valid_custom_base_url(custom_url) {
                 let why = "Enter a valid http:// or https:// Base URL for Custom in Settings > Models."
                     .to_string();
@@ -794,6 +809,12 @@ impl AppState {
                 self.fail_pending(&why);
                 return;
             }
+            extra_env.insert(
+                "FREEFALL_OPENAI_COMPATIBLE_BASE_URL".into(),
+                custom_url.to_string(),
+            );
+        } else if !custom_url.is_empty() && is_valid_custom_base_url(custom_url) {
+            // Also pass Custom Base URL if STT is pointed at `openai-compatible:*`.
             extra_env.insert(
                 "FREEFALL_OPENAI_COMPATIBLE_BASE_URL".into(),
                 custom_url.to_string(),

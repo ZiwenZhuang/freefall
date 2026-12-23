@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import struct
+import sys
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import asdict
@@ -266,10 +267,21 @@ class Session:
             if text.strip() and not self.guard_tripped():
                 await self.start(text)
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
-            await self.emit(
-                "error", code="audio", message="Cannot transcribe or start task"
-            )
+            from ..redact import redact
+
+            raw = redact(str(exc)).strip()
+            self.last_error = f"{type(exc).__name__}: {raw}"[:300]  # local only, for logs and benches
+            print(f"audio listen error: {self.last_error}", file=sys.stderr, flush=True)
+            if "no API key for STT" in raw:
+                msg = (
+                    f"Voice transcription needs an API key for {self.cfg.stt} "
+                    "(add it in Settings > Models > API keys, or change Speech-to-text in Settings > Voice)."
+                )
+            elif raw:
+                msg = f"Cannot transcribe or start task: {raw[:180]}"
+            else:
+                msg = "Cannot transcribe or start task"
+            await self.emit("error", code="audio", message=msg)
 
     async def receive(self, msg):
         if isinstance(msg, bytes):

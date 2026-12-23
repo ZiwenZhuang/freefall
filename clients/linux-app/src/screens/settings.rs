@@ -3,8 +3,9 @@
 use crate::components::{self, SidebarIconKind};
 use crate::keys::{self, KeyDraft};
 use crate::model::providers::{
-    API_KEY_ACCOUNTS, APP_VERSION, PROVIDERS, is_cleartext_remote_base_url, is_custom_provider,
-    is_valid_custom_base_url, provider_named,
+    API_KEY_ACCOUNTS, APP_VERSION, CUSTOM_STT_PROVIDER, DEFAULT_STT_PROVIDER, GEMINI_STT_PROVIDER,
+    PROVIDERS, is_cleartext_remote_base_url, is_custom_provider, is_valid_custom_base_url,
+    provider_named,
 };
 use crate::model::settings::{CaptureMode, PointerTolerance, VoiceEngine};
 use crate::permissions::{PermissionPane, open_permission_settings};
@@ -651,6 +652,52 @@ fn show_voice_pane(ui: &mut Ui, state: &mut AppState, pal: &Palette) {
         ui.label(
             RichText::new(
                 "The microphone opens while you hold the talk keys, and stays open while Live is on.",
+            )
+            .font(t::callout())
+            .color(pal.ink2),
+        );
+        components::divider(ui, pal);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Speech-to-text")
+                    .font(t::body())
+                    .color(pal.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if components::secondary_button(ui, "Apply", true, pal).clicked() {
+                    state.brain_settings_changed();
+                }
+                let stt_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.stt_provider)
+                        .font(t::mono())
+                        .hint_text("Auto (OpenAI / Gemini / Custom)")
+                        .desired_width(210.0),
+                );
+                if stt_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    state.brain_settings_changed();
+                } else if stt_resp.changed() {
+                    state.save_settings();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Presets").font(t::caption()).color(pal.ink3));
+            for (label, val) in [
+                ("Auto", ""),
+                ("OpenAI", DEFAULT_STT_PROVIDER),
+                ("Gemini", GEMINI_STT_PROVIDER),
+                ("Custom", CUSTOM_STT_PROVIDER),
+            ] {
+                ui.add_space(4.0);
+                if components::link_button(ui, label, pal).clicked() {
+                    state.settings.stt_provider = val.to_string();
+                    state.brain_settings_changed();
+                }
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Auto uses OpenAI if its key is saved, else Gemini, else your Custom Base URL (/v1/audio/transcriptions).",
             )
             .font(t::callout())
             .color(pal.ink2),

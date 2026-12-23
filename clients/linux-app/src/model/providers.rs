@@ -5,6 +5,9 @@ use crate::model::settings::InputMode;
 
 pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const DEFAULT_LIVE_PROVIDER: &str = "gemini-live:gemini-4-live";
+pub const DEFAULT_STT_PROVIDER: &str = "openai:gpt-4o-mini-transcribe";
+pub const GEMINI_STT_PROVIDER: &str = "gemini:gemini-3.5-flash-lite";
+pub const CUSTOM_STT_PROVIDER: &str = "openai-compatible:whisper-1";
 pub const APP_VERSION: &str = "0.2.0";
 
 pub const API_KEY_ACCOUNTS: [&str; 5] = [
@@ -144,8 +147,34 @@ pub fn live_vendor(live_provider: &str) -> &str {
         .unwrap_or(live_provider.trim())
 }
 
+/// Resolve the effective speech-to-text spec (`<vendor>:<model>`) for push-to-talk.
+/// When `saved_stt` is blank ("Auto"), picks OpenAI if its key is saved, else Gemini
+/// if its key is saved, else `openai-compatible:whisper-1` when using a Custom endpoint.
+pub fn effective_stt_spec(
+    saved_stt: &str,
+    provider_name: &str,
+    custom_base_url: &str,
+    has_openai_key: bool,
+    has_gemini_key: bool,
+) -> String {
+    let trimmed = saved_stt.trim();
+    if !trimmed.is_empty() && trimmed.contains(':') {
+        return trimmed.to_string();
+    }
+    if has_openai_key {
+        return DEFAULT_STT_PROVIDER.to_string();
+    }
+    if has_gemini_key {
+        return GEMINI_STT_PROVIDER.to_string();
+    }
+    if is_custom_provider(provider_name) && is_valid_custom_base_url(custom_base_url) {
+        return CUSTOM_STT_PROVIDER.to_string();
+    }
+    DEFAULT_STT_PROVIDER.to_string()
+}
+
 /// Key accounts to pass to a locally launched brain, deduplicated in order:
-/// provider's account, live vendor's key, and `OPENAI_API_KEY`.
+/// provider's account, live vendor's key, STT vendor's key, and `OPENAI_API_KEY`.
 pub fn key_accounts_for_brain(provider_name: &str, live_provider: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     let mut push = |acc: &'static str| {
@@ -164,6 +193,16 @@ pub fn key_accounts_for_brain(provider_name: &str, live_provider: &str) -> Vec<&
     }
     push("OPENAI_API_KEY");
     out
+}
+
+pub fn stt_key_account(stt_spec: &str) -> Option<&'static str> {
+    let vendor = stt_spec.split_once(':')?.0.trim().to_ascii_lowercase();
+    match vendor.as_str() {
+        "openai" => Some("OPENAI_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "openai-compatible" => Some("OPENAI_COMPATIBLE_API_KEY"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,5 +497,22 @@ mod tests {
         assert!(!is_cleartext_remote_base_url("http://localhost:8000/v1"));
         assert!(!is_cleartext_remote_base_url("https://api.example.com/v1"));
         assert!(is_cleartext_remote_base_url("http://192.168.1.50:8000/v1"));
+
+        assert_eq!(
+            effective_stt_spec("", "OpenAI", "", true, false),
+            DEFAULT_STT_PROVIDER
+        );
+        assert_eq!(
+            effective_stt_spec("", "Gemini", "", false, true),
+            GEMINI_STT_PROVIDER
+        );
+        assert_eq!(
+            effective_stt_spec("", "Custom", "https://api.example.com/v1", false, false),
+            CUSTOM_STT_PROVIDER
+        );
+        assert_eq!(
+            effective_stt_spec("openai-compatible:SenseVoiceSmall", "OpenAI", "", true, true),
+            "openai-compatible:SenseVoiceSmall"
+        );
     }
 }
