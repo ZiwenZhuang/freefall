@@ -7,14 +7,25 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "freefall_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "freefall-app"
 path = "src/main.rs"
 
 [dependencies]
 freefall-client-core.workspace = true
-freefall-linux.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 eframe.workspace = true
+
+# Linux-only: tray (SNI), Secret Service / portal (D-Bus), X11 helpers and the
+# real backends. Other OSes build the pure-logic modules and the UI only, so the
+# workspace still compiles (and tests run) in macOS/Windows CI.
+[target.'cfg(target_os = "linux")'.dependencies]
+freefall-linux.workspace = true
 ksni.workspace = true
+zbus.workspace = true
+x11rb.workspace = true

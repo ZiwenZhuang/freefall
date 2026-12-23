@@ -148,6 +148,9 @@ pub enum DriverEvent {
         cmd: WireCommand,
         result: CommandResult,
         via: String,
+        /// Global target point (in display points) for pixel/element commands,
+        /// used by the overlay companion to fly to planned/acted points.
+        target: Option<Point>,
         /// Local-only note (never sent to the brain).
         local_note: Option<String>,
     },
@@ -499,7 +502,7 @@ impl<T: Transport> DriverLoop<T> {
                         error: None,
                         observed: Some(json!({ "via": "noop" })),
                     };
-                    if let Err(e) = self.finish_cmd(w.cmd, res, "noop".into(), None) {
+                    if let Err(e) = self.finish_cmd(w.cmd, res, "noop".into(), None, None) {
                         self.emit(DriverEvent::Disconnected(format!("send failed: {e}")));
                         return;
                     }
@@ -1104,12 +1107,19 @@ impl<T: Transport> DriverLoop<T> {
             return self.fail_cmd(cmd, safety::GUIDE_REFUSAL);
         }
 
+        let target_point = line.point().and_then(|(x, y)| {
+            mapping.map(|m| {
+                let (gx, gy) = m.to_global_f64(x as f64, y as f64);
+                Point { x: gx, y: gy }
+            })
+        });
+
         if line.is_element() {
-            let (res, via, mark) = self.run_element(&cmd, &line, effective_mode);
+            let (res, via, target, mark) = self.run_element(&cmd, &line, effective_mode);
             if let Some(m) = mark {
                 self.emit(DriverEvent::Guide(m));
             }
-            return self.finish_cmd(cmd, res, via, None);
+            return self.finish_cmd(cmd, res, via, target, None);
         }
 
         if let Some(pt) = line.point()
@@ -1139,7 +1149,7 @@ impl<T: Transport> DriverLoop<T> {
                 error: None,
                 observed: Some(json!({ "via": "overlay" })),
             };
-            return self.finish_cmd(cmd, res, "overlay".into(), None);
+            return self.finish_cmd(cmd, res, "overlay".into(), target_point, None);
         }
 
         if !line.posts_input() {
@@ -1150,7 +1160,7 @@ impl<T: Transport> DriverLoop<T> {
                 error: None,
                 observed: Some(json!({ "via": "noop" })),
             };
-            return self.finish_cmd(cmd, res, "noop".into(), None);
+            return self.finish_cmd(cmd, res, "noop".into(), target_point, None);
         }
 
         if matches!(line, Line::Open { .. }) {
@@ -1162,7 +1172,7 @@ impl<T: Transport> DriverLoop<T> {
                     error: None,
                     observed: Some(json!({ "via": "dry-run", "open": "app" })),
                 };
-                self.finish_cmd(cmd, res, "dry-run".into(), None)
+                self.finish_cmd(cmd, res, "dry-run".into(), None, None)
             } else {
                 self.fail_cmd(cmd, "open_not_supported")
             };
@@ -1187,7 +1197,7 @@ impl<T: Transport> DriverLoop<T> {
                 error: None,
                 observed: Some(json!({ "via": "dry-run", "planned": planned })),
             };
-            return self.finish_cmd(cmd, res, "dry-run".into(), None);
+            return self.finish_cmd(cmd, res, "dry-run".into(), target_point, None);
         }
         match self.b.input.post(&events, effective_mode, self.binding()) {
             Ok(via) => {
@@ -1199,7 +1209,7 @@ impl<T: Transport> DriverLoop<T> {
                     error: None,
                     observed: Some(json!({ "via": via })),
                 };
-                self.finish_cmd(cmd, res, via.to_string(), None)
+                self.finish_cmd(cmd, res, via.to_string(), target_point, None)
             }
             Err(e) => self.fail_cmd(cmd, &e),
         }
@@ -1210,7 +1220,7 @@ impl<T: Transport> DriverLoop<T> {
         cmd: &WireCommand,
         line: &Line,
         effective_mode: Mode,
-    ) -> (CommandResult, String, Option<GuideMark>) {
+    ) -> (CommandResult, String, Option<Point>, Option<GuideMark>) {
         let at = self.now();
         let fail = |err: &str| {
             (
@@ -1222,6 +1232,7 @@ impl<T: Transport> DriverLoop<T> {
                     observed: None,
                 },
                 "none".into(),
+                None,
                 None,
             )
         };
@@ -1263,6 +1274,11 @@ impl<T: Transport> DriverLoop<T> {
         let Some(current) = now_els.into_iter().find(same) else {
             return fail("stale_target");
         };
+        let (cx, cy) = m.to_global_f64(
+            current.x as f64 + current.w as f64 / 2.0,
+            current.y as f64 + current.h as f64 / 2.0,
+        );
+        let center = Some(Point { x: cx, y: cy });
         let read_back =
             json!({ "role": current.role, "title": current.title, "label": current.label });
         if matches!(line, Line::PointElement { .. }) {
@@ -1280,6 +1296,7 @@ impl<T: Transport> DriverLoop<T> {
                     observed: Some(json!({ "via": "overlay", "element": read_back })),
                 },
                 "overlay".into(),
+                center,
                 mark,
             );
         }
@@ -1311,6 +1328,7 @@ impl<T: Transport> DriverLoop<T> {
                     })),
                 },
                 "dry-run".into(),
+                center,
                 None,
             );
         }
@@ -1324,6 +1342,7 @@ impl<T: Transport> DriverLoop<T> {
                     observed: Some(json!({ "via": via, "element": read_back })),
                 },
                 via.to_string(),
+                center,
                 None,
             ),
             Err(e) => fail(&e),
@@ -1338,7 +1357,7 @@ impl<T: Transport> DriverLoop<T> {
             error: Some(err.into()),
             observed: None,
         };
-        self.finish_cmd(cmd, res, "none".into(), None)
+        self.finish_cmd(cmd, res, "none".into(), None, None)
     }
 
     fn finish_cmd(
@@ -1346,6 +1365,7 @@ impl<T: Transport> DriverLoop<T> {
         cmd: WireCommand,
         res: CommandResult,
         via: String,
+        target: Option<Point>,
         local_note: Option<String>,
     ) -> Result<(), String> {
         if self.in_flight.as_ref().map(|c| c.cmd_id.as_str()) != Some(cmd.cmd_id.as_str()) {
@@ -1353,7 +1373,7 @@ impl<T: Transport> DriverLoop<T> {
         }
         self.in_flight = None;
         self.send(ev::COMMAND_RESULTS, &CommandResults { results: vec![res.clone()] })?;
-        self.emit(DriverEvent::CommandDone { cmd, result: res, via, local_note });
+        self.emit(DriverEvent::CommandDone { cmd, result: res, via, target, local_note });
         Ok(())
     }
 }

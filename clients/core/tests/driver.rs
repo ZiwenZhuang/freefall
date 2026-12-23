@@ -358,3 +358,92 @@ fn pointer_tolerance_and_background_on_whole_screen() {
     assert!(!fakes.posted.lock().unwrap().is_empty());
     h.close();
 }
+
+#[test]
+fn command_done_reports_global_target_for_pixel_and_element_commands() {
+    // 1. Dry-run pixel command and non-targeted command
+    let mut cfg = DriverConfig::new("freefall-test/0.2");
+    cfg.mode = Mode::DryRun;
+    let (h, rx, mut brain, _) = spawn_driver(cfg, false);
+    brain.wait_for("media.frame.meta");
+
+    brain.send(
+        "computer.commands",
+        json!({
+            "frame_seq": 1,
+            "cmds": [
+                { "cmd_id": "p1", "line": "click 640 400" },
+                { "cmd_id": "s1", "line": "say \"hello\"" }
+            ]
+        }),
+    );
+
+    let ev1 = wait_event(&rx, |e| matches!(e, DriverEvent::CommandDone { cmd, .. } if cmd.cmd_id == "p1"));
+    match ev1 {
+        DriverEvent::CommandDone { target, result, .. } => {
+            assert!(result.ok);
+            assert_eq!(target, Some(Point { x: 640.5, y: 400.5 }));
+        }
+        _ => unreachable!(),
+    }
+
+    let ev2 = wait_event(&rx, |e| matches!(e, DriverEvent::CommandDone { cmd, .. } if cmd.cmd_id == "s1"));
+    match ev2 {
+        DriverEvent::CommandDone { target, result, .. } => {
+            assert!(result.ok);
+            assert_eq!(target, None);
+        }
+        _ => unreachable!(),
+    }
+    h.close();
+
+    // 2. Dry-run element command in Private mode (cropped region)
+    let mut cfg = DriverConfig::new("freefall-test/0.2");
+    cfg.mode = Mode::DryRun;
+    let (client_end, brain_end) = mem_pair();
+    let (backends, fakes) = fakes::backends(Some(APP));
+    fakes.tree.lock().unwrap().push(AxNode {
+        role: "button".into(),
+        title: Some("Search".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [600, 300, 80, 30],
+        ..Default::default()
+    });
+    cfg.scope = CaptureScope::Private { display: 1, binding: APP, name: "FixtureApp".into() };
+    let mut brain = ScriptedBrain(brain_end);
+    brain.send("session.created", json!({ "session": "s_1", "brain": "freefall/0.2" }));
+    let (h, rx) = Driver::spawn_with_transport(cfg, client_end, backends);
+    wait_event(&rx, |e| matches!(e, DriverEvent::Connected(_)));
+    let meta = brain.wait_for("media.frame.meta");
+    let region = meta["region"].as_array().unwrap();
+    let rx0 = region[0].as_f64().unwrap();
+    let ry0 = region[1].as_f64().unwrap();
+    let rw = region[2].as_f64().unwrap();
+    let rh = region[3].as_f64().unwrap();
+    brain.wait_for("ax.elements");
+
+    brain.send(
+        "computer.commands",
+        json!({
+            "frame_seq": 1,
+            "cmds": [
+                { "cmd_id": "e1", "line": "press #1", "element": { "table": "t1", "n": 1 } }
+            ]
+        }),
+    );
+
+    let ev = wait_event(&rx, |e| matches!(e, DriverEvent::CommandDone { cmd, .. } if cmd.cmd_id == "e1"));
+    match ev {
+        DriverEvent::CommandDone { target, result, .. } => {
+            assert!(result.ok);
+            let t = target.expect("element command should report global target center");
+            let expected_x = rx0 + (640.0 + 0.5) * (rw / 1280.0);
+            let expected_y = ry0 + (315.0 + 0.5) * (rh / 800.0);
+            assert!((t.x - expected_x).abs() < 1e-6, "got {t:?}, expected ({expected_x}, {expected_y})");
+            assert!((t.y - expected_y).abs() < 1e-6, "got {t:?}, expected ({expected_x}, {expected_y})");
+        }
+        _ => unreachable!(),
+    }
+    h.close();
+}

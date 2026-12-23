@@ -137,6 +137,9 @@ pub mod driver {
             cmd: WireCommand,
             result: CommandResult,
             via: String,
+            /// Global target point (in display points) for pixel/element commands,
+            /// used by the overlay companion to fly to planned/acted points.
+            target: Option<Point>,
             /// Local-only note (never sent to the brain).
             local_note: Option<String>,
         },

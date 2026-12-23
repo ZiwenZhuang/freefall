@@ -921,6 +921,7 @@ version = "0.1.0"
 dependencies = [
  "freefall-client-core",
  "jpeg-encoder",
+ "serde",
  "x11rb",
  "zbus",
 ]
@@ -935,6 +936,8 @@ dependencies = [
  "ksni",
  "serde",
  "serde_json",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]
