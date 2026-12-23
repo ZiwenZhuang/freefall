@@ -64,12 +64,13 @@ impl InputMode {
     pub fn note(self) -> String {
         match self {
             Self::DryRun => "Shows what it would do. Nothing is clicked.".to_string(),
-            Self::Background => format!(
-                "Acts in your apps while you keep working. Your pointer stays put. {LINUX_DRY_RUN_NOTE}"
-            ),
-            Self::Drive => format!(
-                "Uses your real mouse and keyboard. Move to take over. {LINUX_DRY_RUN_NOTE}"
-            ),
+            Self::Background => {
+                "Acts in your apps via AT-SPI and X11 while restoring your pointer.".to_string()
+            }
+            Self::Drive => {
+                "Uses your real mouse and keyboard via X11 XTEST. Move or press Esc twice to stop."
+                    .to_string()
+            }
             Self::Guide => {
                 "Explains, points and draws. You do the clicking; it never acts.".to_string()
             }
@@ -374,10 +375,10 @@ mod tests {
     }
 
     #[test]
-    fn mode_notes_include_linux_preview_for_background_and_drive() {
-        assert!(InputMode::Background.note().contains(LINUX_DRY_RUN_NOTE));
-        assert!(InputMode::Drive.note().contains(LINUX_DRY_RUN_NOTE));
-        assert!(!InputMode::DryRun.note().contains(LINUX_DRY_RUN_NOTE));
-        assert!(!InputMode::Guide.note().contains(LINUX_DRY_RUN_NOTE));
+    fn mode_notes_describe_linux_execution_modes() {
+        assert!(InputMode::Background.note().contains("AT-SPI"));
+        assert!(InputMode::Drive.note().contains("XTEST"));
+        assert!(InputMode::DryRun.note().contains("Nothing is clicked"));
+        assert!(InputMode::Guide.note().contains("never acts"));
     }
 }

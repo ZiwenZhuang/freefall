@@ -1,8 +1,14 @@
-# Freefall for Linux (X11 preview)
+# Freefall for Linux (X11)
 
 Freefall's Linux desktop app (`freefall-app`) and X11 client (`freefall-linux`) replicate the macOS app's UI, protocol, safety rules, and overlay companion in Rust.
 
-**Current milestone: dry-run preview.** Screen capture, Private mode (one-app capture), AT-SPI accessibility reading, global `Ctrl+Space` push-to-talk, `Esc` twice stop / user takeover detection, spoken replies, the on-screen companion overlay, and every UI screen work end to end. Nothing posts real mouse or keyboard input yet: Background and Drive modes are visible in the UI, and the Linux input backend refuses them with a clear message until the next milestone.
+**Supported modes on X11:**
+- **Dry-run:** plans every click/key and shows planned points on the overlay without posting input.
+- **Guide:** explains, points, and draws on screen without posting input.
+- **Background:** executes element actions via AT-SPI (`Action.DoAction`, `Component.GrabFocus`, `EditableText.InsertText`) and falls back to X11 XTEST while restoring your pointer.
+- **Drive:** controls the real mouse and keyboard via X11 XTEST (with `Esc` twice kill switch and user-takeover detection via XInput2).
+
+Wayland ScreenCast / RemoteDesktop portals are future work.
 
 ## Requirements
 

@@ -280,6 +280,7 @@ pub fn resolve_capture_scope(
 pub struct LinuxHost {
     own: freefall_linux::wm::OwnWindows,
     desktop: Option<std::sync::Arc<freefall_linux::x11::Desktop>>,
+    agent_guard: freefall_linux::input_tap::AgentInputGuard,
 }
 
 #[cfg(target_os = "linux")]
@@ -287,7 +288,12 @@ impl LinuxHost {
     pub fn connect() -> Self {
         let own = freefall_linux::wm::OwnWindows::new();
         let desktop = freefall_linux::connect_desktop(own.clone()).ok();
-        Self { own, desktop }
+        let agent_guard = freefall_linux::input_tap::AgentInputGuard::new();
+        Self { own, desktop, agent_guard }
+    }
+
+    pub fn agent_guard(&self) -> freefall_linux::input_tap::AgentInputGuard {
+        self.agent_guard.clone()
     }
 
     pub fn set_visible_to_capture(&self, visible: bool) {
@@ -326,6 +332,7 @@ impl LinuxHost {
     pub fn session_factory(&self) -> SessionFactory {
         let own = self.own.clone();
         let desktop = self.desktop.clone();
+        let agent_guard = self.agent_guard.clone();
         Box::new(move |cfg: &SessionLaunchConfig| {
             own.set_visible_to_capture(cfg.include_own_windows);
             let desk = match &desktop {
@@ -346,7 +353,11 @@ impl LinuxHost {
                 cfg.target_app.as_deref(),
                 &available,
             )?;
-            let backends = freefall_linux::real_backends_on(desk, target_binding);
+            let backends = freefall_linux::real_backends_on_with_guard(
+                desk,
+                target_binding,
+                agent_guard.clone(),
+            );
             let mut dcfg = DriverConfig::new("freefall-linux/0.2");
             dcfg.mode = to_core_mode(cfg.mode);
             dcfg.scope = scope;

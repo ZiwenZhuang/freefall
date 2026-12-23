@@ -70,6 +70,27 @@ pub fn connect_desktop(own: wm::OwnWindows) -> Result<std::sync::Arc<x11::Deskto
     }
 }
 
+/// The real backends on an open desktop with a shared [`input_tap::AgentInputGuard`]
+/// so XTEST input does not trigger `InputTap` user takeover.
+#[cfg(target_os = "linux")]
+pub fn real_backends_on_with_guard(
+    desktop: std::sync::Arc<x11::Desktop>,
+    target: Option<freefall_client_core::privacy::TargetBinding>,
+    guard: input_tap::AgentInputGuard,
+) -> Backends {
+    let input_backend: Box<dyn freefall_client_core::backend::Input + Send> =
+        match input::X11Input::connect(desktop.clone(), guard) {
+            Ok(x) => Box::new(x),
+            Err(_) => Box::new(input::DryRunInput),
+        };
+    Backends {
+        capture: Box::new(x11::X11Capture::new(desktop, target)),
+        ax: Box::new(a11y::AtspiAccessibility::new()),
+        input: input_backend,
+        probe: Box::new(proc::ProcProbe),
+    }
+}
+
 /// The real backends on an open desktop. `target` is the Private-mode app
 /// instance (None for full screen); capture refuses Private-mode plans
 /// without it.
@@ -78,12 +99,7 @@ pub fn real_backends_on(
     desktop: std::sync::Arc<x11::Desktop>,
     target: Option<freefall_client_core::privacy::TargetBinding>,
 ) -> Backends {
-    Backends {
-        capture: Box::new(x11::X11Capture::new(desktop, target)),
-        ax: Box::new(a11y::AtspiAccessibility::new()),
-        input: Box::new(input::DryRunInput),
-        probe: Box::new(proc::ProcProbe),
-    }
+    real_backends_on_with_guard(desktop, target, input_tap::AgentInputGuard::new())
 }
 
 /// The real backends for a full-screen session of this process.

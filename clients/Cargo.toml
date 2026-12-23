@@ -27,7 +27,7 @@ freefall-linux = { path = "linux" }
 # that lies in _NET_WM_PID never passes as the Private-mode target. "xinput":
 # raw input events for Esc twice and user takeover. "xkb": detectable
 # autorepeat for the push-to-talk hotkey.
-x11rb = { version = "=0.13.2", features = ["randr", "composite", "xfixes", "res", "xinput", "xkb"] }
+x11rb = { version = "=0.13.2", features = ["randr", "composite", "xfixes", "res", "xinput", "xkb", "xtest"] }
 zbus = { version = "=5.12.0", default-features = false, features = ["blocking-api", "async-io"] }
 jpeg-encoder = "=0.7.1"
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "x11", "default_fonts", "clipboard"] }

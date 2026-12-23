@@ -28,7 +28,9 @@ use crate::atspi::{self, Accessible};
 use crate::proc::ProcProbe;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const ACTION: &str = "org.a11y.atspi.Action";
 const COMPONENT: &str = "org.a11y.atspi.Component";
+const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const TEXT: &str = "org.a11y.atspi.Text";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -97,6 +99,7 @@ pub fn extent_to_frame(ext: Option<[i32; 4]>, region: [f64; 4], frame: [u32; 2])
 /// An accessible as read from the bus, extents in screen coordinates.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawNode {
+    pub path: String,
     pub role_name: String,
     pub name: String,
     pub description: String,
@@ -236,7 +239,15 @@ impl Walk<'_> {
             return None; // entirely outside the frame: nothing in it is listed
         }
         let (role, secure) = atspi::role(&role_name);
-        let mut n = RawNode { role_name, name: s("Name"), description: s("Description"), enabled, extents, ..Default::default() };
+        let mut n = RawNode {
+            path: path.as_str().to_string(),
+            role_name,
+            name: s("Name"),
+            description: s("Description"),
+            enabled,
+            extents,
+            ..Default::default()
+        };
         if secure {
             return Some(n); // password text: no Text, no children
         }
@@ -279,6 +290,8 @@ pub struct AtspiAccessibility {
     pub limits: WalkLimits,
     last_error: Option<String>,
     last_truncated: bool,
+    last_region: Option<[f64; 4]>,
+    last_frame: Option<[u32; 2]>,
 }
 
 impl Default for AtspiAccessibility {
@@ -289,7 +302,14 @@ impl Default for AtspiAccessibility {
 
 impl AtspiAccessibility {
     pub fn new() -> Self {
-        AtspiAccessibility { bus: None, limits: WalkLimits::default(), last_error: None, last_truncated: false }
+        AtspiAccessibility {
+            bus: None,
+            limits: WalkLimits::default(),
+            last_error: None,
+            last_truncated: false,
+            last_region: None,
+            last_frame: None,
+        }
     }
 
     /// Why the last read came back empty, if it failed (local only).
@@ -330,8 +350,42 @@ impl AtspiAccessibility {
     }
 }
 
+/// Find the first non-secure `RawNode` matching `element`'s role, name/label, and frame rect.
+fn find_matching_node<'a>(
+    nodes: &'a [RawNode],
+    element: &AxElement,
+    region: [f64; 4],
+    frame: [u32; 2],
+) -> Option<&'a RawNode> {
+    for n in nodes {
+        let (role, secure) = atspi::role(&n.role_name);
+        if secure {
+            continue;
+        }
+        let rect = extent_to_frame(n.extents, region, frame);
+        let title_opt = (!n.name.trim().is_empty()).then_some(n.name.trim());
+        let label_opt = (!n.description.trim().is_empty()).then_some(n.description.trim());
+        let name_matches = element.title.as_deref().map(str::trim) == title_opt
+            && element.label.as_deref().map(str::trim) == label_opt;
+        let rect_matches = rect[2] > 0
+            && (rect[0] - element.x).abs() <= 2
+            && (rect[1] - element.y).abs() <= 2
+            && (rect[2] - element.w).abs() <= 2
+            && (rect[3] - element.h).abs() <= 2;
+        if role == element.role && name_matches && rect_matches && !n.path.is_empty() {
+            return Some(n);
+        }
+        if let Some(found) = find_matching_node(&n.children, element, region, frame) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl Accessibility for AtspiAccessibility {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.last_region = Some(region);
+        self.last_frame = Some(frame);
         match self.read(target, Some(region)) {
             Ok(raw) => {
                 self.last_error = None;
@@ -344,18 +398,61 @@ impl Accessibility for AtspiAccessibility {
         }
     }
 
-    fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
-        // TODO(next milestone): re-find the element by role/name/rect in the
-        // target's tree, then Press -> org.a11y.atspi.Action.DoAction(0),
-        // Focus -> org.a11y.atspi.Component.GrabFocus,
-        // Insert -> org.a11y.atspi.EditableText.InsertText at the caret
-        // (never into password text).
-        let verb = match action {
-            AxAction::Press => "press",
-            AxAction::Focus => "focus",
-            AxAction::Insert(_) => "insert",
+    fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        let (Some(region), Some(frame)) = (self.last_region, self.last_frame) else {
+            return Err("no_frame_mapping".into());
         };
-        Err(format!("dry run: AT-SPI {verb} on element {} not posted (actions are not enabled in this build)", element.n.unwrap_or(0)))
+        let limits = self.limits;
+        let app = {
+            let bus = self.bus()?;
+            find_app(bus, target, &ProcProbe)?
+                .ok_or_else(|| format!("target pid {} is not on the accessibility bus", target.pid))?
+        };
+        let (roots, _) = read_app(self.bus()?, &app, Some(region), limits);
+        let node = find_matching_node(&roots, element, region, frame)
+            .ok_or_else(|| "stale_target".to_string())?;
+        let (_, secure) = atspi::role(&node.role_name);
+        if secure {
+            return Err("refused: password or secure field".into());
+        }
+        let path = node.path.clone();
+        let bus = self.bus()?;
+        match action {
+            AxAction::Press => {
+                if bus
+                    .call_method(Some(app.bus_name.as_str()), path.as_str(), Some(ACTION), "DoAction", &(0i32,))
+                    .is_ok()
+                {
+                    return Ok("at-spi");
+                }
+                bus.call_method(Some(app.bus_name.as_str()), path.as_str(), Some(COMPONENT), "GrabFocus", &())
+                    .map_err(zerr("Action.DoAction/GrabFocus"))?;
+                Ok("at-spi")
+            }
+            AxAction::Focus => {
+                bus.call_method(Some(app.bus_name.as_str()), path.as_str(), Some(COMPONENT), "GrabFocus", &())
+                    .map_err(zerr("Component.GrabFocus"))?;
+                Ok("at-spi")
+            }
+            AxAction::Insert(text) => {
+                let _ = bus.call_method(Some(app.bus_name.as_str()), path.as_str(), Some(COMPONENT), "GrabFocus", &());
+                let pos: i32 = bus
+                    .call_method(Some(app.bus_name.as_str()), path.as_str(), Some(TEXT), "GetCharacterCount", &())
+                    .ok()
+                    .and_then(|r| r.body().deserialize().ok())
+                    .unwrap_or(0);
+                let len = text.chars().count().min(i32::MAX as usize) as i32;
+                bus.call_method(
+                    Some(app.bus_name.as_str()),
+                    path.as_str(),
+                    Some(EDITABLE_TEXT),
+                    "InsertText",
+                    &(pos, text.as_str(), len),
+                )
+                .map_err(zerr("EditableText.InsertText"))?;
+                Ok("at-spi")
+            }
+        }
     }
 }
 
@@ -414,10 +511,45 @@ mod tests {
     }
 
     #[test]
-    fn act_refuses_in_this_milestone() {
+    fn act_requires_prior_frame_mapping_and_skips_password_nodes() {
         let mut ax = AtspiAccessibility::new();
-        let el = AxElement { n: Some(3), role: "button".into(), title: None, label: None, placeholder: None, id: None, value: None, enabled: None, x: 0, y: 0, w: 1, h: 1 };
+        let el = AxElement {
+            n: Some(3),
+            role: "button".into(),
+            title: Some("Save".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            enabled: Some(true),
+            x: 10,
+            y: 20,
+            w: 80,
+            h: 24,
+        };
         let e = ax.act(TargetBinding { pid: 1, start_time: 1 }, &el, &AxAction::Press).unwrap_err();
-        assert!(e.starts_with("dry run:") && e.contains("not posted"), "{e}");
+        assert_eq!(e, "no_frame_mapping");
+
+        // Matching helper finds normal button and skips password fields.
+        let region = [0.0, 0.0, 1000.0, 1000.0];
+        let frame = [1000, 1000];
+        let pw = RawNode {
+            path: "/org/a11y/pw".into(),
+            role_name: "password text".into(),
+            name: "Save".into(),
+            enabled: true,
+            extents: Some([10, 20, 80, 24]),
+            ..Default::default()
+        };
+        let btn = RawNode {
+            path: "/org/a11y/btn".into(),
+            role_name: "push button".into(),
+            name: "Save".into(),
+            enabled: true,
+            extents: Some([10, 20, 80, 24]),
+            ..Default::default()
+        };
+        assert_eq!(find_matching_node(&[pw], &el, region, frame), None);
+        assert_eq!(find_matching_node(&[btn], &el, region, frame).map(|n| n.path.as_str()), Some("/org/a11y/btn"));
     }
 }

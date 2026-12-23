@@ -149,13 +149,12 @@ Maintainer: Freefall Contributors <leozhuangzw@outlook.com>
 Homepage: https://github.com/ZiwenZhuang/freefall
 Depends: libc6, libgcc-s1, libx11-6, libxcb1, libxkbcommon0, libgl1 | libegl1, python3 (>= ${PY_MM}), python3 (<< ${PY_NEXT})
 Recommends: pipewire-bin, speech-dispatcher, gnome-keyring | kwalletmanager
-Description: Open-source, model-agnostic voice and screen agent (Linux X11 preview)
+Description: Open-source, model-agnostic voice and screen agent for Linux (X11)
  Freefall desktop app (freefall-app), X11 client (freefall-linux), and local
  Python brain bundled for Ubuntu/Debian X11 desktops.
  .
- Current milestone is dry-run preview: screen capture, Private mode, AT-SPI
- accessibility reading, push-to-talk, spoken replies, and the on-screen
- companion overlay work end to end; real mouse/keyboard input is not posted yet.
+ Supports Dry-run, Guide, Background (AT-SPI + pointer-restoring XTEST), and
+ Drive (X11 XTEST) modes with Esc-twice stop and user takeover detection.
 EOF
 chmod 0644 "$STAGE/DEBIAN/control"
 

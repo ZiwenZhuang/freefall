@@ -38,7 +38,7 @@ pub mod linux_shell {
             Ok((g, rx)) => (Some(g), Some(rx)),
             Err(_) => (None, None),
         };
-        let (input_tap, tap_rx) = match InputTap::start() {
+        let (input_tap, tap_rx) = match InputTap::start_with_guard(host.agent_guard()) {
             Ok((t, rx)) => (Some(t), Some(rx)),
             Err(_) => (None, None),
         };

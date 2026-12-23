@@ -1373,13 +1373,15 @@ impl AppState {
         error: Option<String>,
         local_note: Option<String>,
     ) {
-        if let Some(note) = local_note.or(error).filter(|s| !ok && !s.is_empty()) {
-            let msg = if self.settings.let_model_see_freefall && note.contains("Blocked") {
+        let err_msg = local_note.or(error).filter(|s| !ok && !s.is_empty()).map(|note| {
+            if self.settings.let_model_see_freefall && note.contains("Blocked") {
                 "Blocked by another app".to_string()
             } else {
                 note
-            };
-            self.buddy.show_error(&msg, self.now_mono);
+            }
+        });
+        if let Some(msg) = &err_msg {
+            self.buddy.show_error(msg, self.now_mono);
         } else if ok
             && let Some(pt) = target
             && via != "overlay"
@@ -1408,6 +1410,7 @@ impl AppState {
             },
             ok,
             via,
+            error: err_msg,
             ..Default::default()
         };
         if let Some(active) = self.tasks.iter_mut().find(|t| t.is_active()) {
@@ -1416,6 +1419,7 @@ impl AppState {
             } else {
                 active.steps.push(step);
             }
+            self.save_history();
         }
     }
 

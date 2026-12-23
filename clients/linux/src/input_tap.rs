@@ -8,12 +8,12 @@
 //! [`freefall_client_core::safety::UserEvent`] via [`TapEvent::to_user_event`]
 //! for Esc-twice stop, single-Esc callback, and takeover detection.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{self, ConnectionExt as _, Device, EventMask as XiEventMask, Fp3232, XIEventMask};
 use x11rb::protocol::xproto::{
@@ -64,6 +64,82 @@ pub enum TapEventKind {
     Scroll { button: u32 },
 }
 
+/// Shared guard between [`crate::input::X11Input`] and [`InputTap`].
+///
+/// X11 XTEST events show up in XInput2 raw events without an arbitrary user-data
+/// tag. Wrapping every XTEST injection (plus `conn.sync()`) in [`AgentInputGuard::begin`]
+/// lets `InputTap` mark those synthetic events with [`EVENT_TAG`] so the safety
+/// arbiter ignores our own input while real user input — and ALWAYS Escape —
+/// still interrupts immediately.
+#[derive(Clone, Debug)]
+pub struct AgentInputGuard {
+    inner: Arc<GuardInner>,
+}
+
+#[derive(Debug)]
+struct GuardInner {
+    epoch: Instant,
+    active: AtomicUsize,
+    grace_until_ms: AtomicU64,
+}
+
+/// Scoped guard returned by [`AgentInputGuard::begin`].
+pub struct AgentPostingGuard<'a> {
+    guard: &'a AgentInputGuard,
+    grace_ms: u64,
+}
+
+impl Default for AgentInputGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentInputGuard {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(GuardInner {
+                epoch: Instant::now(),
+                active: AtomicUsize::new(0),
+                grace_until_ms: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.inner.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Mark the start of an XTEST injection batch. On drop, extends a short
+    /// grace window (`100 ms`) so already-queued XInput2 raw events from the
+    /// X server are still tagged as agent-generated.
+    pub fn begin(&self) -> AgentPostingGuard<'_> {
+        self.begin_with_grace(100)
+    }
+
+    pub fn begin_with_grace(&self, grace_ms: u64) -> AgentPostingGuard<'_> {
+        self.inner.active.fetch_add(1, Ordering::SeqCst);
+        AgentPostingGuard { guard: self, grace_ms }
+    }
+
+    /// True while an XTEST injection is in flight or within its post-sync grace window.
+    pub fn is_active(&self) -> bool {
+        if self.inner.active.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        let until = self.inner.grace_until_ms.load(Ordering::SeqCst);
+        until > 0 && self.now_ms() <= until
+    }
+}
+
+impl Drop for AgentPostingGuard<'_> {
+    fn drop(&mut self) {
+        let deadline = self.guard.now_ms().saturating_add(self.grace_ms);
+        self.guard.inner.grace_until_ms.fetch_max(deadline, Ordering::SeqCst);
+        self.guard.inner.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One global input event observed by [`InputTap`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TapEvent {
@@ -74,6 +150,9 @@ pub struct TapEvent {
     pub y: Option<f64>,
     /// Monotonic seconds since the tap started.
     pub t: f64,
+    /// True when observed while Freefall's own XTEST backend was injecting input
+    /// (never true for Escape key-down).
+    pub agent_generated: bool,
 }
 
 impl TapEvent {
@@ -95,7 +174,8 @@ impl TapEvent {
             TapEventKind::MouseDrag { .. } => UserEventKind::MouseDrag,
             TapEventKind::Scroll { .. } => UserEventKind::Scroll,
         };
-        let mut ev = UserEvent::new(kind, 0, self.t);
+        let tag = if self.agent_generated && !self.is_escape_down() { EVENT_TAG } else { 0 };
+        let mut ev = UserEvent::new(kind, tag, self.t);
         if let (Some(x), Some(y)) = (self.x, self.y) {
             ev = ev.with_pos(x, y);
         }
@@ -124,12 +204,12 @@ impl KeyMap {
             return 0;
         }
         let base = (kc - self.min_keycode) as usize * self.keysyms_per_keycode;
-        if shifted && self.keysyms_per_keycode > 1 {
-            if let Some(&sym) = self.keysyms.get(base + 1)
-                && sym != 0
-            {
-                return sym;
-            }
+        if shifted
+            && self.keysyms_per_keycode > 1
+            && let Some(&sym) = self.keysyms.get(base + 1)
+            && sym != 0
+        {
+            return sym;
         }
         self.keysyms.get(base).copied().unwrap_or(0)
     }
@@ -221,7 +301,7 @@ impl TapState {
         } else {
             TapEventKind::KeyUp { keycode, keysym }
         };
-        TapEvent { kind, modifiers: self.modifiers, x: None, y: None, t }
+        TapEvent { kind, modifiers: self.modifiers, x: None, y: None, t, agent_generated: false }
     }
 
     pub fn on_button(&mut self, button: u32, pressed: bool, pos: Option<(f64, f64)>, t: f64) -> Option<TapEvent> {
@@ -234,6 +314,7 @@ impl TapState {
                 x,
                 y,
                 t,
+                agent_generated: false,
             });
         }
         if button < 32 {
@@ -245,7 +326,7 @@ impl TapState {
             }
         }
         let kind = if pressed { TapEventKind::MouseDown { button } } else { TapEventKind::MouseUp { button } };
-        Some(TapEvent { kind, modifiers: self.modifiers, x, y, t })
+        Some(TapEvent { kind, modifiers: self.modifiers, x, y, t, agent_generated: false })
     }
 
     pub fn on_motion(&mut self, dx: f64, dy: f64, pos: Option<(f64, f64)>, t: f64) -> TapEvent {
@@ -255,7 +336,7 @@ impl TapState {
         } else {
             TapEventKind::MouseMove { dx, dy }
         };
-        TapEvent { kind, modifiers: self.modifiers, x, y, t }
+        TapEvent { kind, modifiers: self.modifiers, x, y, t, agent_generated: false }
     }
 }
 
@@ -287,6 +368,12 @@ impl InputTap {
     /// Start listening for global raw input events on `$DISPLAY`.
     /// Returns the tap handle (drop to stop) and the event receiver.
     pub fn start() -> Result<(Self, mpsc::Receiver<TapEvent>), String> {
+        Self::start_with_guard(AgentInputGuard::new())
+    }
+
+    /// Start listening with a shared [`AgentInputGuard`] so Freefall's own XTEST
+    /// injections are tagged with `EVENT_TAG` and ignored by the takeover arbiter.
+    pub fn start_with_guard(guard: AgentInputGuard) -> Result<(Self, mpsc::Receiver<TapEvent>), String> {
         let (conn, screen) = x11rb::connect(None).map_err(|e| format!("input tap: cannot open X display: {e}"))?;
         let root = conn.setup().roots.get(screen).ok_or("input tap: no such screen")?.root;
 
@@ -346,7 +433,7 @@ impl InputTap {
         let t_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("freefall-input-tap".into())
-            .spawn(move || run_loop(&t_conn, root, wake_win, &t_stop, &tx))
+            .spawn(move || run_loop(&t_conn, root, wake_win, &t_stop, &guard, &tx))
             .map_err(|e| format!("input tap: spawn thread: {e}"))?;
 
         Ok((InputTap { conn, wake_win, wake_atom, stop, thread: Some(thread) }, rx))
@@ -384,6 +471,7 @@ fn run_loop(
     root: u32,
     wake_win: u32,
     stop: &AtomicBool,
+    guard: &AgentInputGuard,
     tx: &mpsc::Sender<TapEvent>,
 ) {
     let start = Instant::now();
@@ -428,10 +516,13 @@ fn run_loop(
             }
             _ => None,
         };
-        if let Some(ev) = tap_ev
-            && tx.send(ev).is_err()
-        {
-            break;
+        if let Some(mut ev) = tap_ev {
+            if !ev.is_escape_down() && guard.is_active() {
+                ev.agent_generated = true;
+            }
+            if tx.send(ev).is_err() {
+                break;
+            }
         }
     }
     // Keep xinput import used even if variants change.
@@ -504,5 +595,23 @@ mod tests {
         assert_eq!(sc.kind, TapEventKind::Scroll { button: 4 });
         assert_eq!(sc.to_user_event().kind, UserEventKind::Scroll);
         assert!(s.on_button(4, false, Some((105.0, 200.0)), 0.61).is_none());
+    }
+
+    #[test]
+    fn agent_guard_tags_non_escape_events_only() {
+        let g = AgentInputGuard::new();
+        assert!(!g.is_active());
+        {
+            let _posting = g.begin_with_grace(0);
+            assert!(g.is_active());
+        }
+        let mut mv = TapState::new().on_motion(1.0, 1.0, Some((10.0, 20.0)), 1.0);
+        mv.agent_generated = true;
+        assert!(mv.to_user_event().is_ours());
+
+        // Escape must never be suppressed even if flagged.
+        let mut esc = TapState::new().on_key(9, XK_ESCAPE, true, 1.1);
+        esc.agent_generated = true;
+        assert!(!esc.to_user_event().is_ours());
     }
 }

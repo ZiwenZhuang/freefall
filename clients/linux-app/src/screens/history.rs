@@ -262,8 +262,10 @@ pub fn show_history(
                                     if idx > 0 {
                                         components::divider(ui, pal);
                                     }
-                                    let row_h = if step.waited_ms.unwrap_or(0) > 0 {
-                                        48.0
+                                    let has_err = !step.ok
+                                        && step.error.as_deref().is_some_and(|e| !e.is_empty());
+                                    let row_h = if step.waited_ms.unwrap_or(0) > 0 || has_err {
+                                        50.0
                                     } else {
                                         38.0
                                     };
@@ -357,7 +359,15 @@ pub fn show_history(
                                         cx += w + 1.0;
                                     }
 
-                                    if let Some(wait) = step.waited_ms
+                                    if let Some(err) = step.error.as_deref().filter(|e| !step.ok && !e.is_empty()) {
+                                        ui.painter().text(
+                                            pos2(bar_x, bar_y + 15.0),
+                                            egui::Align2::LEFT_TOP,
+                                            truncate_end(err, 46),
+                                            sans(9.5, Weight::Medium),
+                                            pal.cutaway,
+                                        );
+                                    } else if let Some(wait) = step.waited_ms
                                         && wait > 0
                                     {
                                         ui.painter().text(
@@ -378,7 +388,11 @@ pub fn show_history(
                                         pal.ink,
                                     );
 
-                                    resp.on_hover_text(step.clock_tooltip());
+                                    let tip = match step.error.as_deref().filter(|e| !step.ok && !e.is_empty()) {
+                                        Some(err) => format!("{err}\n{}", step.clock_tooltip()),
+                                        None => step.clock_tooltip(),
+                                    };
+                                    resp.on_hover_text(tip);
                                 }
                             });
 

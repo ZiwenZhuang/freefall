@@ -110,3 +110,22 @@ fn live_hotkey_grabs_and_ungrabs_cleanly() {
     let (grab2, _rx2) = HotkeyGrab::start_ctrl_space().expect("re-grab Ctrl+Space after stop");
     drop(grab2);
 }
+
+#[test]
+#[ignore = "requires a live X11 display"]
+fn live_xtest_connects_and_guards_modes() {
+    use freefall_client_core::backend::Input;
+    use freefall_client_core::plan::PlannedEvent;
+    use freefall_client_core::protocol::Mode;
+    use freefall_linux::input::{X11Input, XTEST_INPUT};
+    use freefall_linux::input_tap::AgentInputGuard;
+
+    let desktop = Desktop::connect(OwnWindows::new()).expect("connect X11 desktop");
+    let guard = AgentInputGuard::new();
+    let mut input = X11Input::connect(desktop, guard).expect("connect XTEST input backend");
+    assert_eq!(input.name(), XTEST_INPUT);
+    assert!(input.post(&[PlannedEvent::Sleep { ms: 1 }], Mode::DryRun, None).is_err());
+    assert!(input.post(&[PlannedEvent::Sleep { ms: 1 }], Mode::Guide, None).is_err());
+    assert_eq!(input.post(&[PlannedEvent::Sleep { ms: 1 }], Mode::Drive, None).unwrap(), "xtest");
+    assert_eq!(input.post(&[PlannedEvent::Sleep { ms: 1 }], Mode::Background, None).unwrap(), "xtest-bg");
+}

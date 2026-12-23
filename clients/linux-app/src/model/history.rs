@@ -28,6 +28,8 @@ pub struct Step {
     #[serde(default)]
     pub via: String,
     #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
     pub see: Option<u64>,
     #[serde(default)]
     pub send: Option<u64>,
@@ -119,7 +121,12 @@ impl TaskRecord {
     pub fn copy_log(&self) -> String {
         self.steps
             .iter()
-            .map(|s| format!("{}\t{:.2} s", s.line, s.total_ms() as f64 / 1000.0))
+            .map(|s| match &s.error {
+                Some(err) if !s.ok && !err.is_empty() => {
+                    format!("{}\t{:.2} s\tERROR: {err}", s.line, s.total_ms() as f64 / 1000.0)
+                }
+                _ => format!("{}\t{:.2} s", s.line, s.total_ms() as f64 / 1000.0),
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
