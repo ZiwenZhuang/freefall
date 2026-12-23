@@ -141,6 +141,27 @@ pub fn resolve_launch(
         }
     }
 
+    // 2b. Packaged install (e.g. `.deb`): `<exe>/../lib/freefall/brain-python`
+    // or `/usr/lib/freefall/brain-python`.
+    let mut packaged_candidates = Vec::new();
+    if let Some(exe_dir) = exe_path.and_then(|e| e.parent()) {
+        packaged_candidates.push(exe_dir.join("../lib/freefall/brain-python"));
+    }
+    packaged_candidates.push(PathBuf::from("/usr/lib/freefall/brain-python"));
+    for cand in packaged_candidates {
+        if cand.is_file() {
+            let cwd = cand
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            return Ok(BrainLaunchPlan {
+                program: cand,
+                args: serve,
+                cwd,
+            });
+        }
+    }
+
     // 3. `uv run --quiet --project ROOT python ...`
     if let Some(r) = root {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -492,5 +513,28 @@ mod tests {
         k2.insert("OPENAI_API_KEY".into(), "sk-bbb".into());
         assert_ne!(key_fingerprint("openai:gpt-6-luna", &k1), key_fingerprint("openai:gpt-6-luna", &k2));
         assert_ne!(key_fingerprint("openai:gpt-6-luna", &k1), key_fingerprint("fake:demo", &k1));
+    }
+
+    #[test]
+    fn resolve_launch_finds_packaged_brain_relative_to_exe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "freefall-pkg-test-{}",
+            std::process::id()
+        ));
+        let bin_dir = tmp.join("usr/bin");
+        let lib_dir = tmp.join("usr/lib/freefall");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let launcher = lib_dir.join("brain-python");
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+
+        let exe = bin_dir.join("freefall-app");
+        let plan = resolve_launch(None, Some(&exe), "127.0.0.1", 8765, "fake:demo").unwrap();
+        assert_eq!(plan.program, bin_dir.join("../lib/freefall/brain-python"));
+        assert_eq!(plan.args[0], "-m");
+        assert_eq!(plan.args[1], "freefall.cli");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

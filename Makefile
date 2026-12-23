@@ -17,6 +17,7 @@ help:
 	@echo ""
 	@echo "Linux (X11, docs/linux/README.md):"
 	@echo "make linux-app       Python brain + freefall-app + menu entry (scripts/install-linux.sh)"
+	@echo "make linux-deb       build a Debian (.deb) package in dist/ (scripts/package-linux-deb.sh)"
 	@echo "make linux-run       start freefall-app (it starts its brain by itself)"
 	@echo "make linux-doctor    display, accessibility, audio, keyring and brain checks, with fixes"
 	@echo "make linux-demo      dry run of the Linux client on your real screen with the demo model"
@@ -106,13 +107,16 @@ build-clients:
 CARGO_LINUX := scripts/linux-cargo.sh
 LINUX_BIN := clients/target/release
 
-.PHONY: linux-app linux-app-debug linux-run linux-doctor linux-demo linux-shots test-linux-app
+.PHONY: linux-app linux-app-debug linux-deb linux-run linux-doctor linux-demo linux-shots test-linux-app
 
 linux-app:
 	scripts/install-linux.sh
 
 linux-app-debug:
 	scripts/install-linux.sh --debug
+
+linux-deb:
+	scripts/package-linux-deb.sh
 
 linux-run:
 	@test -x $(LINUX_BIN)/freefall-app || scripts/install-linux.sh

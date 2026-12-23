@@ -14,6 +14,7 @@ Freefall's Linux desktop app (`freefall-app`) and X11 client (`freefall-linux`) 
 
 ```bash
 make linux-app       # install Python brain (.venv), build freefall-app + freefall-linux, add menu entry
+make linux-deb       # build a self-contained Debian package in dist/freefall_*.deb
 make linux-doctor    # check X11, AT-SPI, PipeWire, speech, keyring and brain, with plain-words fixes
 make linux-run       # launch freefall-app (it starts its own local brain)
 ```
