@@ -14,7 +14,7 @@ pub mod linux_shell {
     use crate::screens::popover::show_popover;
     use crate::screens::settings::{SettingsUiState, show_settings};
     use crate::screens::share::show_disclosure;
-    use crate::state::AppState;
+    use crate::state::{AppState, DemoState};
     use crate::theme::{self, Palette};
     use crate::tray::{TrayController, TrayEvent, TrayViewModel};
     use eframe::egui::{self, Pos2, Rect, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2};
@@ -53,7 +53,9 @@ pub mod linux_shell {
                 .with_inner_size(vec2(360.0, 656.0))
                 .with_resizable(false)
                 .with_decorations(false)
+                .with_transparent(true)
                 .with_always_on_top()
+                .with_taskbar(false)
                 .with_visible(!show_onboarding_initially)
                 .with_title("Freefall"),
             ..Default::default()
@@ -157,6 +159,56 @@ pub mod linux_shell {
             }
         }
 
+        fn should_show_overlay(&self) -> bool {
+            (!self.show_onboarding && self.state.buddy.visible)
+                || !self.state.buddy.ink.is_empty()
+                || matches!(self.state.demo, DemoState::Running)
+        }
+
+        fn tick_state(&mut self, ctx: &egui::Context) -> (Pos2, f64) {
+            self.poll_external_events(ctx);
+
+            // Sync own-window capture exclusion setting.
+            self.host
+                .set_visible_to_capture(self.state.settings.let_model_see_freefall);
+
+            // Periodically refresh screen bounds (avoid 60 Hz RandR queries).
+            if self.last_screen_poll.elapsed() >= Duration::from_secs(2) {
+                self.last_screen_poll = Instant::now();
+                self.screen_rect = self.host.screen_rect();
+            }
+
+            // Advance AppState + BuddyModel.
+            let pointer: Pos2 = self.host.pointer().unwrap_or(self.state.pointer);
+            if self.last_desktop_sync.elapsed() >= Duration::from_millis(250) {
+                self.last_desktop_sync = Instant::now();
+                let frontmost = self.host.frontmost_with_name();
+                self.state.update_desktop_state(frontmost, pointer);
+            }
+            let now = self.started.elapsed().as_secs_f64();
+            self.state.tick(now, pointer);
+
+            // Disclosure gate triggered by connect().
+            if self.state.request_show_disclosure {
+                self.state.request_show_disclosure = false;
+                if !self.show_onboarding {
+                    self.state.shareable_apps = self.host.shareable_apps();
+                    self.show_disclosure = true;
+                }
+            }
+
+            // Update tray icon/title/tooltip when changed.
+            let vm = self.state.tray_view_model(self.dark);
+            if vm != self.last_tray_vm {
+                self.last_tray_vm = vm.clone();
+                if let Some(t) = &self.tray {
+                    t.update(vm);
+                }
+            }
+
+            (pointer, now)
+        }
+
         fn poll_external_events(&mut self, ctx: &egui::Context) {
             // Tray events.
             let tray_events: Vec<TrayEvent> = self
@@ -246,47 +298,33 @@ pub mod linux_shell {
     }
 
     impl eframe::App for FreefallApp {
+        fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+            [0.0, 0.0, 0.0, 0.0]
+        }
+
+        fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            self.tick_state(ctx);
+            if self.state.request_quit {
+                self.state.shutdown();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            // If any child viewport needs to open while the root popover is hidden,
+            // wake up `ui()` once so `show_viewport_immediate` can map it.
+            if self.show_onboarding
+                || self.show_settings
+                || self.show_history
+                || self.show_disclosure
+                || self.should_show_overlay()
+            {
+                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            }
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let ctx = ui.ctx().clone();
-            self.poll_external_events(&ctx);
-
-            // Sync own-window capture exclusion setting.
-            self.host
-                .set_visible_to_capture(self.state.settings.let_model_see_freefall);
-
-            // Periodically refresh screen bounds (avoid 60 Hz RandR queries).
-            if self.last_screen_poll.elapsed() >= Duration::from_secs(2) {
-                self.last_screen_poll = Instant::now();
-                self.screen_rect = self.host.screen_rect();
-            }
-
-            // Advance AppState + BuddyModel.
-            let pointer: Pos2 = self.host.pointer().unwrap_or(self.state.pointer);
-            if self.last_desktop_sync.elapsed() >= Duration::from_millis(250) {
-                self.last_desktop_sync = Instant::now();
-                let frontmost = self.host.frontmost_with_name();
-                self.state.update_desktop_state(frontmost, pointer);
-            }
-            let now = self.started.elapsed().as_secs_f64();
-            self.state.tick(now, pointer);
-
-            // Disclosure gate triggered by connect().
-            if self.state.request_show_disclosure {
-                self.state.request_show_disclosure = false;
-                if !self.show_onboarding {
-                    self.state.shareable_apps = self.host.shareable_apps();
-                    self.show_disclosure = true;
-                }
-            }
-
-            // Update tray icon/title/tooltip when changed.
-            let vm = self.state.tray_view_model(self.dark);
-            if vm != self.last_tray_vm {
-                self.last_tray_vm = vm.clone();
-                if let Some(t) = &self.tray {
-                    t.update(vm);
-                }
-            }
+            let (pointer, now) = self.tick_state(&ctx);
 
             // Quit request.
             if self.state.request_quit {
@@ -297,8 +335,15 @@ pub mod linux_shell {
 
             let pal = Palette::for_dark(self.dark);
 
-            // Close popover on focus loss (transient behavior).
-            if self.popover_visible {
+            // eframe unconditionally calls `window.set_visible(true)` on the root
+            // viewport after the first frame; re-hide it whenever the popover is
+            // supposed to stay closed (e.g. during first-run onboarding).
+            if !self.popover_visible {
+                if ctx.input(|i| i.viewport().visible()) != Some(false) {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+            } else {
+                // Close popover on focus loss (transient behavior).
                 let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
                 if focused {
                     self.popover_had_focus = true;
@@ -439,7 +484,7 @@ pub mod linux_shell {
             }
 
             // Transparent click-through Overlay viewport (full primary screen).
-            if self.state.buddy.visible || !self.state.buddy.ink.is_empty() {
+            if self.should_show_overlay() {
                 let over_pill = self
                     .state
                     .buddy
@@ -459,6 +504,7 @@ pub mod linux_shell {
                         .with_decorations(false)
                         .with_transparent(true)
                         .with_always_on_top()
+                        .with_active(false)
                         .with_taskbar(false)
                         .with_mouse_passthrough(want_passthrough),
                     |ui, _class| {
