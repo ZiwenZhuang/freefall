@@ -60,6 +60,8 @@ class BrainConfig:
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
     guide: bool = False
+    # Target desktop OS for the planner prompt ("macos" or "linux").
+    platform: str = "macos"
 
 
 @dataclass
@@ -502,8 +504,13 @@ class Brain:
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
-                               guide=self.cfg.guide)
+        prompt = system_prompt(
+            self.space,
+            pointer=self.pointer is not None and not self.cfg.guide,
+            elements=bool(table),
+            guide=self.cfg.guide,
+            platform=self.cfg.platform,
+        )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -828,6 +835,25 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
+                # With the offline heuristic decider (no visual verifier), a model
+                # emitting `done` on the same turn it just mutated the screen has not
+                # seen the result yet: take one more turn on the settled screenshot
+                # so the model verifies the goal was actually reached.
+                if (
+                    self._turn_mutated
+                    and not self.cfg.dry_run
+                    and turn < self.cfg.max_turns
+                    and getattr(self.decider, "name", None) == "local"
+                ):
+                    self.print("deferring same-turn done (offline decider): verifying on next screenshot")
+                    self.feedback.append(
+                        f"You wrote done ({summary!r}) right after acting, before seeing the updated screen. "
+                        "Inspect the new screenshot now: if the goal is truly complete, write done \"...\"; "
+                        "otherwise continue with the next commands."
+                    )
+                    self._done_summary = None
+                    await self._settle()
+                    continue
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:

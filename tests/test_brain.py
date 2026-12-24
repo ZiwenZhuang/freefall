@@ -267,3 +267,29 @@ def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
         brain.decider = None
         result = asyncio.run(brain.run("check the label"))
         assert result.status == "done" and result.verified_p is None
+
+
+def test_linux_prompt_uses_linux_shortcuts():
+    from freefall.brain.prompt import system_prompt
+
+    p = system_prompt(platform="linux")
+    assert "Linux (X11)" in p
+    assert "alt+tab" in p
+    assert "Never use cmd+space or cmd+tab" in p
+    assert "macOS computer" not in p
+
+
+def test_local_decider_defers_same_turn_done_after_mutation():
+    from freefall.decide.local import LocalDecider
+
+    scripts = [
+        'click 100 100\ndone "clicked"\n',
+        'click 200 200\n',
+        'done "really finished"\n',
+    ]
+    brain, provider, backend, _ = make(scripts, decider=LocalDecider(), dry_run=False, max_turns=4)
+    result = asyncio.run(brain.run("open the chat"))
+    assert result.status == "done"
+    assert result.turns == 3
+    assert result.summary == "really finished"
+    assert len(provider.calls) == 3

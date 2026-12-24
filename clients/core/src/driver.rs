@@ -1122,7 +1122,8 @@ impl<T: Transport> DriverLoop<T> {
             return self.finish_cmd(cmd, res, via, target, None);
         }
 
-        if let Some(pt) = line.point()
+        if line.posts_input()
+            && let Some(pt) = line.point()
             && self.history.is_stale(seq, self.now(), Some(pt), 48)
         {
             return self.fail_cmd(cmd, "stale_target");

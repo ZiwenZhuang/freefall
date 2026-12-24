@@ -190,6 +190,7 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
+        self.client_name = str(data.get("client") or "")
         if data.get("confirmations") is False:
             self.confirmations = False
         await self.emit(
@@ -419,6 +420,17 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        client_name = getattr(self, "client_name", "")
+        platform = (
+            "linux"
+            if ("linux" in client_name.lower() or (not client_name and sys.platform == "linux"))
+            else "macos"
+        )
+        from ..redact import redact
+
+        def _log_task(msg: str) -> None:
+            print(f"[task] {redact(msg)}", file=sys.stderr, flush=True)
+
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -427,7 +439,7 @@ class Session:
             clock=self.clock,
             tasks=self.tasks,
             gate=WireGate(self, decision),
-            printer=lambda _: None,
+            printer=_log_task,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
             telemetry=self.telemetry,
@@ -440,6 +452,7 @@ class Session:
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 guide=guide,
+                platform=platform,
             ),
         )
         if self.state:
@@ -503,12 +516,19 @@ class Session:
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
                 del self.guide_history[:-GUIDE_HISTORY]
             self.tasks.note(result.summary or result.status, t.id)
+            print(
+                f"[task] ended status={result.status} turns={result.turns} cmds={result.commands} "
+                f"summary={result.summary!r} error={result.error!r}",
+                file=sys.stderr,
+                flush=True,
+            )
             if result.status != "done":
                 self.stopped.add(t.id)
+                reason = result.error or result.summary or result.status
                 await self.emit(
                     "error",
                     code=result.status,
-                    message="Task ended without verification",
+                    message=f"Task ended ({result.status}): {reason[:160]}" if reason else "Task ended without verification",
                 )
         except TimeoutError:
             message = "Task exceeded its time limit"

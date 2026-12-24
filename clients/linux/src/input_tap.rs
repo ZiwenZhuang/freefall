@@ -111,10 +111,10 @@ impl AgentInputGuard {
     }
 
     /// Mark the start of an XTEST injection batch. On drop, extends a short
-    /// grace window (`100 ms`) so already-queued XInput2 raw events from the
+    /// grace window (`250 ms`) so already-queued XInput2 raw events from the
     /// X server are still tagged as agent-generated.
     pub fn begin(&self) -> AgentPostingGuard<'_> {
-        self.begin_with_grace(100)
+        self.begin_with_grace(250)
     }
 
     pub fn begin_with_grace(&self, grace_ms: u64) -> AgentPostingGuard<'_> {
