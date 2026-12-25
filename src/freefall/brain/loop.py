@@ -156,6 +156,7 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self._interrupt_reason: str | None = None
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
@@ -174,6 +175,7 @@ class Brain:
 
     def interrupt(self, reason: str = "user input") -> None:
         """Called from the input monitor (any thread) when the user takes over."""
+        self._interrupt_reason = reason
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -775,14 +777,19 @@ class Brain:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
+                reason = self._interrupt_reason or "user input"
+                self._interrupt_reason = None
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
-                self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if reason == "command rejected":
+                    self.interrupted.clear()
+                else:
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.interrupted.clear()
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             turn += 1
             early = None
             if (

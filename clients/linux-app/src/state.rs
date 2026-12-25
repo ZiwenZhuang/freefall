@@ -1386,7 +1386,12 @@ impl AppState {
             && let Some(pt) = target
             && via != "overlay"
         {
-            self.buddy.point(pt, 1.5, self.now_mono);
+            // In dry-run the real cursor doesn't move, so hold the buddy at the
+            // planned point for 1.5 s. In live Drive/Background modes, keep the
+            // hold brief (0.35 s) so the orb doesn't linger over the clicked UI
+            // in the next X11 screenshot.
+            let hold_s = if via == "dry-run" { 1.5 } else { 0.35 };
+            self.buddy.point(pt, hold_s, self.now_mono);
             if via == "dry-run" {
                 self.buddy.draw_ink(InkItem {
                     kind: InkKind::Circle,

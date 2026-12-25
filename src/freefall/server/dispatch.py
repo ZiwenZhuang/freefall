@@ -46,9 +46,15 @@ def stale(cmd, frame, latest, now):
 
     def pixels(f):
         with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
+            return im.convert("L").crop(box).tobytes()
 
-    return pixels(frame) != pixels(latest)
+    a, b = pixels(frame), pixels(latest)
+    if len(a) != len(b):
+        return True
+    if not a:
+        return False
+    changed = sum(1 for x, y in zip(a, b) if abs(x - y) > 12)
+    return changed >= 3 and changed * 20 >= len(a)
 
 
 class WireGate(SafetyGate):

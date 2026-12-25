@@ -843,8 +843,9 @@ impl<T: Transport> DriverLoop<T> {
         }
 
         // Change detection: FrameGate if backend supplies a luma grid, else JPEG byte diff
-        let changed_rect: Option<Vec<i64>> = if let Some(grid) = self.b.capture.last_luma_grid() {
-            self.gate.feed(&grid, frame.width, frame.height).map(|r| r.to_vec())
+        let luma_grid = self.b.capture.last_luma_grid();
+        let changed_rect: Option<Vec<i64>> = if let Some(grid) = luma_grid.as_deref() {
+            self.gate.feed(grid, frame.width, frame.height).map(|r| r.to_vec())
         } else if self.last_jpeg.as_deref() != Some(frame.jpeg.as_slice()) {
             self.last_jpeg = Some(frame.jpeg.clone());
             Some(vec![0, 0, frame.width as i64, frame.height as i64])
@@ -880,7 +881,8 @@ impl<T: Transport> DriverLoop<T> {
         };
         self.send(ev::FRAME_META, &meta)?;
         self.last_frame_sent = Some(Instant::now());
-        self.history.record(seq, ts, wire_changed_rect);
+        self.history
+            .record_with_grid(seq, ts, wire_changed_rect, Some(size), luma_grid);
         self.frames.push_back((seq, Mapping { region: plan.region, frame: size }));
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();

@@ -371,6 +371,7 @@ impl LinuxHost {
             dcfg.confirmations = cfg.confirmations;
             dcfg.confirm_via_events = true;
             dcfg.capture_enabled = cfg.capture_enabled;
+            dcfg.stale_ms = 2500.0;
             dcfg.pointer_tolerance = to_core_tolerance(cfg.pointer_tolerance);
             dcfg.speak_live = cfg.speak_live;
 

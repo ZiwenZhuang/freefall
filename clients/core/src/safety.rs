@@ -2,6 +2,7 @@
 //! agent, pointer tolerance, stale-target history, the session mode gates every
 //! command, and confirmations default to deny. Mirrors `Safety.swift`.
 
+use crate::frame_gate::{COLS as LUMA_COLS, ROWS as LUMA_ROWS};
 use crate::protocol::Mode;
 
 /// Tag put on every input event the agent posts, so the monitor can tell agent
@@ -257,7 +258,16 @@ pub struct FrameHistoryEntry {
     /// `None` = unknown change (assume changed), `Some([])` = heartbeat (unchanged),
     /// `Some([x, y, w, h])` = changed rect in frame pixels.
     pub changed_rect: Option<Vec<i64>>,
+    /// Frame dimensions `[width, height]` when a luma grid was recorded.
+    pub frame_size: Option<[u32; 2]>,
+    /// Optional 256 x 160 luma sample grid for local target-patch staleness checks.
+    pub luma_grid: Option<Vec<u8>>,
 }
+
+/// Keep luma grids only for the most recent entries to cap memory (< 700 KB).
+const KEEP_LUMA_GRIDS: usize = 16;
+/// Minimum per-cell luma difference to count a target-patch cell as changed.
+const PATCH_LUMA_DIFF: i32 = 12;
 
 impl Default for FrameHistory {
     fn default() -> Self {
@@ -270,10 +280,33 @@ impl FrameHistory {
         FrameHistory { stale_ms, capacity, entries: Vec::new() }
     }
     pub fn record(&mut self, seq: u32, ts: f64, changed_rect: Option<Vec<i64>>) {
-        self.entries.push(FrameHistoryEntry { seq, ts, changed_rect });
+        self.record_with_grid(seq, ts, changed_rect, None, None);
+    }
+    pub fn record_with_grid(
+        &mut self,
+        seq: u32,
+        ts: f64,
+        changed_rect: Option<Vec<i64>>,
+        frame_size: Option<[u32; 2]>,
+        luma_grid: Option<Vec<u8>>,
+    ) {
+        let grid = luma_grid.filter(|g| g.len() == LUMA_COLS * LUMA_ROWS);
+        self.entries.push(FrameHistoryEntry {
+            seq,
+            ts,
+            changed_rect,
+            frame_size: grid.as_ref().and(frame_size),
+            luma_grid: grid,
+        });
         if self.entries.len() > self.capacity {
             let excess = self.entries.len() - self.capacity;
             self.entries.drain(0..excess);
+        }
+        if self.entries.len() > KEEP_LUMA_GRIDS {
+            let prune_end = self.entries.len() - KEEP_LUMA_GRIDS;
+            for e in &mut self.entries[..prune_end] {
+                e.luma_grid = None;
+            }
         }
     }
     pub fn latest(&self) -> Option<&FrameHistoryEntry> {
@@ -290,6 +323,22 @@ impl FrameHistory {
             return false;
         }
         let Some((px, py)) = point else { return true };
+
+        // Prefer comparing the actual luma grid around `(px, py)` between `base`
+        // and the latest frame: a single global `changed_rect` bounding box
+        // spans across unrelated animations (system clock, overlay orb, timers)
+        // and falsely marks untouched targets stale.
+        if let (Some(base_grid), Some([bw, bh])) = (base.luma_grid.as_deref(), base.frame_size)
+            && let Some(latest) = later.last()
+            && let (Some(latest_grid), Some([lw, lh])) =
+                (latest.luma_grid.as_deref(), latest.frame_size)
+        {
+            if bw != lw || bh != lh || bw == 0 || bh == 0 {
+                return true;
+            }
+            return patch_changed(base_grid, latest_grid, bw, bh, px, py, radius);
+        }
+
         for e in later {
             let Some(r) = &e.changed_rect else { return true };
             if r.is_empty() {
@@ -308,6 +357,43 @@ impl FrameHistory {
         }
         false
     }
+}
+
+/// True when the local luma patch around `(px, py)` (within `radius` px)
+/// materially changed between `base` and `latest`.
+fn patch_changed(
+    base: &[u8],
+    latest: &[u8],
+    width: u32,
+    height: u32,
+    px: i64,
+    py: i64,
+    radius: i64,
+) -> bool {
+    let w = width as f64;
+    let h = height as f64;
+    let x0 = (px - radius).clamp(0, width as i64 - 1) as f64;
+    let x1 = (px + radius).clamp(0, width as i64 - 1) as f64;
+    let y0 = (py - radius).clamp(0, height as i64 - 1) as f64;
+    let y1 = (py + radius).clamp(0, height as i64 - 1) as f64;
+
+    let c0 = ((x0 / w) * LUMA_COLS as f64).floor().clamp(0.0, (LUMA_COLS - 1) as f64) as usize;
+    let c1 = ((x1 / w) * LUMA_COLS as f64).floor().clamp(0.0, (LUMA_COLS - 1) as f64) as usize;
+    let r0 = ((y0 / h) * LUMA_ROWS as f64).floor().clamp(0.0, (LUMA_ROWS - 1) as f64) as usize;
+    let r1 = ((y1 / h) * LUMA_ROWS as f64).floor().clamp(0.0, (LUMA_ROWS - 1) as f64) as usize;
+
+    let mut total = 0usize;
+    let mut changed = 0usize;
+    for r in r0..=r1 {
+        let row = r * LUMA_COLS;
+        for c in c0..=c1 {
+            total += 1;
+            if (base[row + c] as i32 - latest[row + c] as i32).abs() > PATCH_LUMA_DIFF {
+                changed += 1;
+            }
+        }
+    }
+    changed >= 3 && changed * 20 >= total
 }
 
 /// What a client without UI answers to `confirm.request`.
@@ -410,6 +496,36 @@ mod tests {
         assert!(h.is_stale(Some(1), 2.3, Some((640, 400)), 48));
         // Within stale_ms -> not stale
         assert!(!h.is_stale(Some(1), 1.0, Some((640, 400)), 48));
+    }
+
+    #[test]
+    fn frame_history_luma_patch_ignores_unrelated_corner_changes() {
+        let mut h = FrameHistory::default();
+        let base = vec![100u8; LUMA_COLS * LUMA_ROWS];
+        h.record_with_grid(1, 0.0, Some(vec![0, 0, 1280, 720]), Some([1280, 720]), Some(base.clone()));
+
+        // Mutate top-right clock (c=250, r=2) and bottom-left buddy (c=30, r=140):
+        // global bounding box covers (170, 433), yet the pixels at (170, 433) never moved.
+        let mut next = base.clone();
+        for c in 248..255 {
+            next[2 * LUMA_COLS + c] = 220;
+        }
+        for c in 25..35 {
+            next[140 * LUMA_COLS + c] = 220;
+        }
+        h.record_with_grid(2, 2.0, Some(vec![125, 0, 1150, 640]), Some([1280, 720]), Some(next.clone()));
+        assert!(!h.is_stale(Some(1), 2.5, Some((170, 433)), 48));
+
+        // Now actually change pixels right on (170, 433) -> must be detected as stale!
+        let tc = ((170.0 / 1280.0) * LUMA_COLS as f64) as usize;
+        let tr = ((433.0 / 720.0) * LUMA_ROWS as f64) as usize;
+        for r in tr.saturating_sub(3)..=(tr + 3).min(LUMA_ROWS - 1) {
+            for c in tc.saturating_sub(3)..=(tc + 3).min(LUMA_COLS - 1) {
+                next[r * LUMA_COLS + c] = 240;
+            }
+        }
+        h.record_with_grid(3, 2.6, Some(vec![125, 0, 1150, 640]), Some([1280, 720]), Some(next));
+        assert!(h.is_stale(Some(1), 2.8, Some((170, 433)), 48));
     }
 
     #[test]
