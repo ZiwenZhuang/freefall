@@ -23,7 +23,57 @@ pub mod linux_shell {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    /// Acquire a per-user single-instance lock via a Linux abstract Unix socket.
+    /// Returns `Ok(Some(rx))` when this process is the primary instance (`rx`
+    /// fires whenever a second launch asks to show/toggle Freefall), or
+    /// `Ok(None)` when an existing instance was signaled and this process should exit.
+    fn acquire_single_instance() -> Result<Option<mpsc::Receiver<()>>, String> {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+        let uid = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "0".to_string());
+        let name = format!("freefall-app-instance-{uid}");
+        let addr = SocketAddr::from_abstract_name(name.as_bytes())
+            .map_err(|e| format!("single-instance addr: {e}"))?;
+
+        match UnixListener::bind_addr(&addr) {
+            Ok(listener) => {
+                let (tx, rx) = mpsc::channel();
+                let _ = std::thread::Builder::new()
+                    .name("freefall-instance".into())
+                    .spawn(move || {
+                        for conn in listener.incoming() {
+                            if conn.is_ok() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    });
+                Ok(Some(rx))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                // Signal the running instance to show its popover and exit cleanly.
+                let _ = UnixStream::connect_addr(&addr);
+                Ok(None)
+            }
+            Err(e) => Err(format!("single-instance bind: {e}")),
+        }
+    }
+
     pub fn run_app() -> Result<(), String> {
+        let activate_rx = match acquire_single_instance() {
+            Ok(Some(rx)) => Some(rx),
+            Ok(None) => return Ok(()),
+            Err(_) => None,
+        };
+
         let dark = appearance::detect_dark_mode();
         theme::set_dark(dark);
         theme::set_reduce_motion(appearance::detect_reduce_motion());
@@ -77,12 +127,14 @@ pub mod linux_shell {
                     hotkey_rx,
                     _input_tap: input_tap,
                     tap_rx,
+                    activate_rx,
                     dark,
                     started: Instant::now(),
                     last_perm_poll: Instant::now(),
                     last_theme_poll: Instant::now(),
                     last_desktop_sync: Instant::now(),
                     last_screen_poll: Instant::now(),
+                    last_hint_poll: Instant::now() - Duration::from_secs(5),
                     popover_visible: !show_onboarding_initially,
                     popover_had_focus: false,
                     show_onboarding: show_onboarding_initially,
@@ -109,12 +161,14 @@ pub mod linux_shell {
         hotkey_rx: Option<mpsc::Receiver<HotkeyEvent>>,
         _input_tap: Option<InputTap>,
         tap_rx: Option<mpsc::Receiver<TapEvent>>,
+        activate_rx: Option<mpsc::Receiver<()>>,
         dark: bool,
         started: Instant,
         last_perm_poll: Instant,
         last_theme_poll: Instant,
         last_desktop_sync: Instant,
         last_screen_poll: Instant,
+        last_hint_poll: Instant,
 
         popover_visible: bool,
         popover_had_focus: bool,
@@ -178,6 +232,20 @@ pub mod linux_shell {
                 self.screen_rect = self.host.screen_rect();
             }
 
+            // Keep EWMH _NET_WM_STATE_SKIP_TASKBAR / _NET_WM_STATE_SKIP_PAGER
+            // applied to Freefall Overlay and the tray popover (winit ignores
+            // with_taskbar(false) on X11). Fast for the first few seconds after
+            // launch/mapping, then every 2 s.
+            let hint_interval = if self.started.elapsed() < Duration::from_secs(5) {
+                Duration::from_millis(400)
+            } else {
+                Duration::from_secs(2)
+            };
+            if self.last_hint_poll.elapsed() >= hint_interval {
+                self.last_hint_poll = Instant::now();
+                self.host.apply_window_hints(!self.show_onboarding);
+            }
+
             // Advance AppState + BuddyModel.
             let pointer: Pos2 = self.host.pointer().unwrap_or(self.state.pointer);
             if self.last_desktop_sync.elapsed() >= Duration::from_millis(250) {
@@ -238,6 +306,17 @@ pub mod linux_shell {
                         self.state.request_quit = true;
                     }
                 }
+            }
+
+            // Second-instance activation signal: show/toggle popover.
+            let mut activated = false;
+            if let Some(rx) = &self.activate_rx {
+                while rx.try_recv().is_ok() {
+                    activated = true;
+                }
+            }
+            if activated && !self.popover_visible {
+                self.toggle_popover(ctx);
             }
 
             // Global Ctrl+Space hotkey.

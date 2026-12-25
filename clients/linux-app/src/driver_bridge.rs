@@ -335,6 +335,19 @@ impl LinuxHost {
         self.desktop.as_ref()?.frontmost_with_name()
     }
 
+    /// Hide the click-through overlay (and transient tray popover when not
+    /// onboarding) from Ubuntu's dock, Alt+Tab, and Activities Overview.
+    pub fn apply_window_hints(&self, hide_popover_from_taskbar: bool) {
+        let Some(d) = &self.desktop else {
+            return;
+        };
+        if hide_popover_from_taskbar {
+            d.apply_own_window_hints(&[OVERLAY_TITLE, "Freefall"], &[OVERLAY_TITLE]);
+        } else {
+            d.apply_own_window_hints(&[OVERLAY_TITLE], &[OVERLAY_TITLE]);
+        }
+    }
+
     pub fn session_factory(&self) -> SessionFactory {
         let own = self.own.clone();
         let desktop = self.desktop.clone();

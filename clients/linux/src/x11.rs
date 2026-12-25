@@ -40,6 +40,9 @@ x11rb::atom_manager! {
         _NET_WM_NAME,
         _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN,
+        _NET_WM_STATE_SKIP_TASKBAR,
+        _NET_WM_STATE_SKIP_PAGER,
+        _NET_WM_STATE_STICKY,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NORMAL,
         _NET_WM_WINDOW_TYPE_DIALOG,
@@ -388,6 +391,68 @@ impl Desktop {
             .configure_window(win_id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         self.conn.sync().map_err(err("activate sync"))?;
         Ok(())
+    }
+
+    /// Ensure Freefall's own overlay / transient popover windows carry EWMH
+    /// `_NET_WM_STATE_SKIP_TASKBAR` and `_NET_WM_STATE_SKIP_PAGER` (plus
+    /// `_NET_WM_STATE_STICKY` for `sticky_titles`) so GNOME/Mutter keeps them
+    /// out of Ubuntu's dock, Alt+Tab, and Activities Overview.
+    pub fn apply_own_window_hints(&self, skip_taskbar_titles: &[&str], sticky_titles: &[&str]) {
+        use x11rb::protocol::xproto::{ClientMessageEvent, EventMask};
+
+        let Ok(wins) = self.windows() else {
+            return;
+        };
+        let a = &self.atoms;
+        let mut sent = false;
+        for w in &wins {
+            if !self.own.is_own(w) {
+                continue;
+            }
+            let want_skip = skip_taskbar_titles.iter().any(|&t| w.props.title == t);
+            let want_sticky = sticky_titles.iter().any(|&t| w.props.title == t);
+            if !want_skip && !want_sticky {
+                continue;
+            }
+            let states = self.prop32(w.props.id, a._NET_WM_STATE, AtomEnum::ATOM.into());
+            let has_tb = states.contains(&a._NET_WM_STATE_SKIP_TASKBAR);
+            let has_pg = states.contains(&a._NET_WM_STATE_SKIP_PAGER);
+            let has_st = states.contains(&a._NET_WM_STATE_STICKY);
+
+            if want_skip && (!has_tb || !has_pg) {
+                let ev = ClientMessageEvent::new(
+                    32,
+                    w.props.id,
+                    a._NET_WM_STATE,
+                    [1, a._NET_WM_STATE_SKIP_TASKBAR, a._NET_WM_STATE_SKIP_PAGER, 2, 0],
+                );
+                let _ = self.conn.send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    ev,
+                );
+                sent = true;
+            }
+            if want_sticky && !has_st {
+                let ev = ClientMessageEvent::new(
+                    32,
+                    w.props.id,
+                    a._NET_WM_STATE,
+                    [1, a._NET_WM_STATE_STICKY, 0, 2, 0],
+                );
+                let _ = self.conn.send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    ev,
+                );
+                sent = true;
+            }
+        }
+        if sent {
+            let _ = self.conn.flush();
+        }
     }
 
     fn rect_of(&self, w: u32) -> Option<([f64; 4], bool, bool)> {
