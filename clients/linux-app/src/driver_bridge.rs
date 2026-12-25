@@ -276,6 +276,11 @@ pub fn resolve_capture_scope(
     }
 }
 
+/// Window title of the full-screen transparent click-through overlay viewport.
+/// Registered as a transparent own-window so full-screen X11 capture never
+/// paints a full-screen black rectangle over the desktop.
+pub const OVERLAY_TITLE: &str = "Freefall Overlay";
+
 #[cfg(target_os = "linux")]
 pub struct LinuxHost {
     own: freefall_linux::wm::OwnWindows,
@@ -287,6 +292,7 @@ pub struct LinuxHost {
 impl LinuxHost {
     pub fn connect() -> Self {
         let own = freefall_linux::wm::OwnWindows::new();
+        own.add_transparent_title(OVERLAY_TITLE);
         let desktop = freefall_linux::connect_desktop(own.clone()).ok();
         let agent_guard = freefall_linux::input_tap::AgentInputGuard::new();
         Self { own, desktop, agent_guard }

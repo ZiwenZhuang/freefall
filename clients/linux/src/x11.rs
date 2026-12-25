@@ -34,6 +34,8 @@ x11rb::atom_manager! {
         _NET_CLIENT_LIST,
         _NET_CLIENT_LIST_STACKING,
         _NET_ACTIVE_WINDOW,
+        _NET_WM_DESKTOP,
+        _NET_CURRENT_DESKTOP,
         _NET_WM_PID,
         _NET_WM_NAME,
         _NET_WM_STATE,
@@ -329,6 +331,65 @@ impl Desktop {
         Some(Point { x: r.root_x as f64, y: r.root_y as f64 })
     }
 
+    /// Activate (un-minimize, switch workspace if needed, raise, and focus) a
+    /// managed top-level X11 window via EWMH `_NET_ACTIVE_WINDOW`.
+    pub fn activate_window(&self, win_id: u32) -> Result<(), String> {
+        use x11rb::protocol::xproto::{
+            ClientMessageEvent, ConfigureWindowAux, EventMask, StackMode,
+        };
+        use x11rb::wrapper::ConnectionExt as _;
+
+        // Switch to the window's virtual desktop first when applicable.
+        let win_desk = self
+            .prop32(win_id, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL.into())
+            .first()
+            .copied();
+        let cur_desk = self
+            .prop32(self.root, self.atoms._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL.into())
+            .first()
+            .copied();
+        if let (Some(wd), Some(cd)) = (win_desk, cur_desk)
+            && wd != 0xFFFF_FFFF
+            && wd != cd
+        {
+            let ev = ClientMessageEvent::new(
+                32,
+                self.root,
+                self.atoms._NET_CURRENT_DESKTOP,
+                [wd, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            let _ = self.conn.send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            );
+        }
+
+        // Send EWMH _NET_ACTIVE_WINDOW (source indication 2 = pager/tool,
+        // which GNOME/Mutter honors even from background apps).
+        let active_ev = ClientMessageEvent::new(
+            32,
+            win_id,
+            self.atoms._NET_ACTIVE_WINDOW,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        self.conn
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                active_ev,
+            )
+            .map_err(err("activate _NET_ACTIVE_WINDOW"))?;
+        let _ = self.conn.map_window(win_id);
+        let _ = self
+            .conn
+            .configure_window(win_id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        self.conn.sync().map_err(err("activate sync"))?;
+        Ok(())
+    }
+
     fn rect_of(&self, w: u32) -> Option<([f64; 4], bool, bool)> {
         let attrs = self.conn.get_window_attributes(w).ok()?;
         let geom = self.conn.get_geometry(w).ok()?;
@@ -342,11 +403,20 @@ impl Desktop {
         ))
     }
 
-    /// On-screen rects (global points) of Freefall's own windows: managed
-    /// ones of this process, registered ids, and unmanaged popups of this
-    /// process (override-redirect children of the root).
+    /// On-screen rects (global points) of Freefall's own opaque windows:
+    /// managed ones of this process (excluding transparent click-through
+    /// overlays registered on [`OwnWindows`]), explicitly registered ids, and
+    /// unmanaged popups of this process (override-redirect children of the root).
     pub fn own_rects(&self, windows: &[Window]) -> Vec<[f64; 4]> {
-        let mut out: Vec<[f64; 4]> = windows.iter().filter(|w| w.on_screen && self.own.is_own(w)).map(|w| w.rect).collect();
+        let mut out: Vec<[f64; 4]> = windows
+            .iter()
+            .filter(|w| {
+                w.on_screen
+                    && self.own.is_own(w)
+                    && !self.own.is_transparent_overlay(w)
+            })
+            .map(|w| w.rect)
+            .collect();
         for id in self.own.registered() {
             if let Some((r, true, _)) = self.rect_of(id) {
                 out.push(r);

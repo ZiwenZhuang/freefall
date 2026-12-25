@@ -132,6 +132,7 @@ pub fn resolve(props: Vec<WindowProps>, probe: &dyn ProcessProbe) -> Vec<Window>
 pub struct OwnWindows {
     pid: u32,
     ids: Arc<Mutex<HashSet<u32>>>,
+    transparent_titles: Arc<Mutex<HashSet<String>>>,
     visible_to_capture: Arc<AtomicBool>,
 }
 
@@ -150,7 +151,12 @@ impl OwnWindows {
     /// Windows of `pid` count as own (tests, or an app that runs the client
     /// in a helper process).
     pub fn for_pid(pid: u32) -> Self {
-        OwnWindows { pid, ids: Arc::default(), visible_to_capture: Arc::new(AtomicBool::new(false)) }
+        OwnWindows {
+            pid,
+            ids: Arc::default(),
+            transparent_titles: Arc::default(),
+            visible_to_capture: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn pid(&self) -> u32 {
@@ -188,6 +194,27 @@ impl OwnWindows {
 
     pub fn is_own(&self, w: &Window) -> bool {
         self.contains(w.props.id, w.pid) || self.contains(w.props.top_level, None)
+    }
+
+    /// Mark an own window title (such as the full-screen transparent click-through
+    /// overlay) so full-screen capture does not black out its bounding rectangle.
+    /// It still counts as `is_own` (excluded from `window_infos` and `shareable_apps`).
+    pub fn add_transparent_title(&self, title: impl Into<String>) {
+        self.transparent_titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(title.into());
+    }
+
+    /// True if `w` is an own transparent overlay whose bounding box must not be
+    /// painted black over the desktop during full-screen capture.
+    pub fn is_transparent_overlay(&self, w: &Window) -> bool {
+        self.is_own(w)
+            && self
+                .transparent_titles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(w.props.title.as_str())
     }
 }
 
@@ -260,6 +287,69 @@ pub fn find_app<'a>(apps: &'a [AppInfo], query: &str) -> Result<&'a AppInfo, Str
             many.iter().map(|a| a.binding.pid.to_string()).collect::<Vec<_>>().join(", ")
         )),
     }
+}
+
+/// Find the best managed window matching `query` (by WM_CLASS class/instance,
+/// window title, or process name; case-insensitive). Includes minimized windows
+/// (`_NET_WM_STATE_HIDDEN`) so `open "App"` can un-minimize and focus them.
+/// Excludes Freefall's own windows and desktop/dock windows.
+/// When `bound` is `Some(b)` (Private mode), only considers windows owned by `b`.
+pub fn match_window<'a>(
+    windows: &'a [Window],
+    own: &OwnWindows,
+    query: &str,
+    bound: Option<TargetBinding>,
+    proc_name: &dyn Fn(u32) -> Option<String>,
+) -> Option<&'a Window> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, bool, usize, &'a Window)> = None;
+    for (idx, w) in windows.iter().enumerate() {
+        if own.is_own(w) || !matches!(w.props.kind, WindowKind::Normal | WindowKind::Dialog) {
+            continue;
+        }
+        if let Some(b) = bound
+            && w.owner != Some(b)
+        {
+            continue;
+        }
+        let pname = w.pid.and_then(proc_name).unwrap_or_default();
+        let candidates = [
+            w.props.class.1.as_str(),
+            w.props.class.0.as_str(),
+            pname.as_str(),
+            w.props.title.as_str(),
+        ];
+        let mut score: u8 = 0;
+        for c in candidates {
+            let cl = c.trim().to_lowercase();
+            if cl.is_empty() {
+                continue;
+            }
+            let s = if cl == q {
+                4
+            } else if cl.starts_with(&q) || cl.ends_with(&format!(".{q}")) || cl.ends_with(&format!("-{q}")) {
+                3
+            } else if cl.contains(&q) {
+                2
+            } else if q.len() >= 3 && q.contains(&cl) && cl.len() >= 3 {
+                1
+            } else {
+                0
+            };
+            score = score.max(s);
+        }
+        if score == 0 {
+            continue;
+        }
+        let key = (score, w.on_screen, idx);
+        if best.is_none_or(|(bs, bo, bi, _)| key > (bs, bo, bi)) {
+            best = Some((score, w.on_screen, idx, w));
+        }
+    }
+    best.map(|(_, _, _, w)| w)
 }
 
 /// `WM_CLASS`: two NUL-terminated strings, instance then class.
@@ -394,5 +484,59 @@ mod tests {
         assert_eq!(latin1(&[0x63, 0x61, 0x66, 0xe9]), "café");
         assert_eq!(extents(&[1, 2, 3, 4, 5]), [1, 2, 3, 4]);
         assert_eq!(extents(&[1, 2]), [0; 4]);
+    }
+
+    #[test]
+    fn transparent_overlay_is_own_but_exempt_from_mask() {
+        let probe = Probe(HashMap::from([(20, 222), (10, 111)]));
+        let mut overlay = props(1, 20, "freefall-app");
+        overlay.title = "Freefall Overlay".into();
+        let mut settings = props(2, 20, "freefall-app");
+        settings.title = "Settings".into();
+        let mut spoof = props(3, 10, "evil");
+        spoof.title = "Freefall Overlay".into();
+
+        let ws = resolve(vec![overlay, settings, spoof], &probe);
+        let own = OwnWindows::for_pid(20);
+        own.add_transparent_title("Freefall Overlay");
+
+        // Own overlay: still `is_own` (never listed/shared), and exempt from blackout mask.
+        assert!(own.is_own(&ws[0]));
+        assert!(own.is_transparent_overlay(&ws[0]));
+        // Own opaque window: still `is_own` and NOT exempt from blackout mask.
+        assert!(own.is_own(&ws[1]));
+        assert!(!own.is_transparent_overlay(&ws[1]));
+        // Another process with the same title: never treated as own.
+        assert!(!own.is_own(&ws[2]));
+        assert!(!own.is_transparent_overlay(&ws[2]));
+        // Excluded from window_infos and shareable_apps.
+        let infos = window_infos(&ws, &own);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].owner.pid, 10);
+    }
+
+    #[test]
+    fn match_window_finds_minimized_and_localized_apps_and_respects_private_bound() {
+        let probe = Probe(HashMap::from([(10, 1), (11, 2), (20, 3)]));
+        let mut feishu = props(1, 10, "Bytedance-feishu");
+        feishu.class = ("bytedance-feishu".into(), "Bytedance-feishu".into());
+        feishu.title = "飞书".into();
+        feishu.hidden = true; // minimized!
+        let mut firefox = props(2, 11, "firefox_firefox");
+        firefox.title = "GitLab — Mozilla Firefox".into();
+        let own_win = props(3, 20, "freefall-app");
+
+        let ws = resolve(vec![feishu, firefox, own_win], &probe);
+        let own = OwnWindows::for_pid(20);
+
+        assert_eq!(match_window(&ws, &own, "Feishu", None, &|_| None).unwrap().props.id, 1);
+        assert_eq!(match_window(&ws, &own, "飞书", None, &|_| None).unwrap().props.id, 1);
+        assert_eq!(match_window(&ws, &own, "Firefox", None, &|_| None).unwrap().props.id, 2);
+        assert!(match_window(&ws, &own, "freefall", None, &|_| None).is_none());
+
+        // Private mode bound to Firefox refuses to match Feishu.
+        let bound_ff = TargetBinding { pid: 11, start_time: 2 };
+        assert!(match_window(&ws, &own, "Feishu", Some(bound_ff), &|_| None).is_none());
+        assert_eq!(match_window(&ws, &own, "Firefox", Some(bound_ff), &|_| None).unwrap().props.id, 2);
     }
 }

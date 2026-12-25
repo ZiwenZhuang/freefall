@@ -400,11 +400,12 @@ impl<T: Transport> Client<T> {
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
-        if matches!(line, Line::Open { .. }) {
+        if let Line::Open { target: app } = &line {
             return if effective_mode == Mode::DryRun {
                 Ok(json!({ "via": "dry-run", "open": "app" }))
             } else {
-                Err("open_not_supported".into())
+                let via = self.b.input.open(app, effective_mode, self.binding())?;
+                Ok(json!({ "via": via, "open": app }))
             };
         }
         let target = self.binding();

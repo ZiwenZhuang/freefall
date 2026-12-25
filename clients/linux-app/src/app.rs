@@ -498,7 +498,7 @@ pub mod linux_shell {
                 ctx.show_viewport_immediate(
                     overlay_id,
                     ViewportBuilder::default()
-                        .with_title("Freefall Overlay")
+                        .with_title(crate::driver_bridge::OVERLAY_TITLE)
                         .with_position(scr.min)
                         .with_inner_size(scr.size())
                         .with_decorations(false)

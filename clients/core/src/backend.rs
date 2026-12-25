@@ -67,6 +67,17 @@ pub trait Input {
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(&mut self, events: &[PlannedEvent], mode: Mode, target: Option<TargetBinding>) -> Result<&'static str, String>;
+
+    /// Focus a running application window or launch an app by name (`open "App"`).
+    /// Default implementation reports `open_not_supported`.
+    fn open(
+        &mut self,
+        _target_app: &str,
+        _mode: Mode,
+        _bound: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        Err("open_not_supported".into())
+    }
 }
 
 /// Every OS seam a client needs, boxed and `Send` so a session driver can own

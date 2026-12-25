@@ -1164,7 +1164,7 @@ impl<T: Transport> DriverLoop<T> {
             return self.finish_cmd(cmd, res, "noop".into(), target_point, None);
         }
 
-        if matches!(line, Line::Open { .. }) {
+        if let Line::Open { target } = &line {
             return if effective_mode == Mode::DryRun {
                 let res = CommandResult {
                     cmd_id: cmd.cmd_id.clone(),
@@ -1175,7 +1175,19 @@ impl<T: Transport> DriverLoop<T> {
                 };
                 self.finish_cmd(cmd, res, "dry-run".into(), None, None)
             } else {
-                self.fail_cmd(cmd, "open_not_supported")
+                match self.b.input.open(target, effective_mode, self.binding()) {
+                    Ok(via) => {
+                        let res = CommandResult {
+                            cmd_id: cmd.cmd_id.clone(),
+                            ok: true,
+                            at: self.now(),
+                            error: None,
+                            observed: Some(json!({ "via": via, "open": target })),
+                        };
+                        self.finish_cmd(cmd, res, via.to_string(), None, None)
+                    }
+                    Err(e) => self.fail_cmd(cmd, &e),
+                }
             };
         }
 

@@ -149,6 +149,63 @@ pub fn scroll_buttons(dx: i64, dy: i64) -> Vec<u8> {
     out
 }
 
+/// Score a `.desktop` file's contents against `query` (case-insensitive).
+/// Returns `0` when `NoDisplay=true`, `Hidden=true`, or no field matches.
+pub fn score_desktop_entry(file_stem: &str, contents: &str, query: &str) -> u8 {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let mut in_desktop_entry = false;
+    let mut candidates: Vec<String> = vec![file_stem.to_lowercase()];
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if (k == "NoDisplay" || k == "Hidden") && v.eq_ignore_ascii_case("true") {
+            return 0;
+        }
+        if k == "Type" && !v.eq_ignore_ascii_case("Application") {
+            return 0;
+        }
+        if k == "Name"
+            || k.starts_with("Name[")
+            || k == "GenericName"
+            || k.starts_with("GenericName[")
+            || k == "StartupWMClass"
+        {
+            candidates.push(v.to_lowercase());
+        }
+    }
+    let mut best = 0u8;
+    for c in candidates {
+        let s = if c == q {
+            4
+        } else if c.starts_with(&q) || c.ends_with(&format!(".{q}")) || c.ends_with(&format!("-{q}")) {
+            3
+        } else if c.contains(&q) {
+            2
+        } else {
+            0
+        };
+        best = best.max(s);
+    }
+    best
+}
+
 #[cfg(target_os = "linux")]
 mod xtest_impl {
     use super::*;
@@ -421,21 +478,42 @@ mod xtest_impl {
 
             let _guard = self.guard.begin();
             let result: Result<(), String> = (|| {
-                for ev in events {
+                for (idx, ev) in events.iter().enumerate() {
+                    let next = events.get(idx + 1);
                     match ev {
                         PlannedEvent::MouseMove { x, y } => {
                             let rx = x.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
                             let ry = y.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
                             self.fake(MOTION_NOTIFY_EVENT, 0, rx, ry)?;
                             self.sync()?;
+                            if matches!(
+                                next,
+                                Some(
+                                    PlannedEvent::MouseDown { .. }
+                                        | PlannedEvent::MouseUp { .. }
+                                        | PlannedEvent::Scroll { .. }
+                                        | PlannedEvent::MouseMove { .. }
+                                )
+                            ) {
+                                thread::sleep(Duration::from_millis(15));
+                            }
                         }
                         PlannedEvent::MouseDown { button } => {
                             self.fake(BUTTON_PRESS_EVENT, x11_button(*button), 0, 0)?;
                             self.sync()?;
+                            if matches!(
+                                next,
+                                Some(PlannedEvent::MouseUp { .. } | PlannedEvent::MouseMove { .. })
+                            ) {
+                                thread::sleep(Duration::from_millis(25));
+                            }
                         }
                         PlannedEvent::MouseUp { button } => {
                             self.fake(BUTTON_RELEASE_EVENT, x11_button(*button), 0, 0)?;
                             self.sync()?;
+                            if matches!(next, Some(PlannedEvent::MouseDown { .. })) {
+                                thread::sleep(Duration::from_millis(40));
+                            }
                         }
                         PlannedEvent::Scroll { dx, dy } => {
                             for btn in scroll_buttons(*dx, *dy) {
@@ -455,6 +533,12 @@ mod xtest_impl {
                                 .ok_or_else(|| format!("key '{key}' is not mapped in current X11 layout"))?;
                             self.key_press(kc)?;
                             self.sync()?;
+                            if matches!(
+                                next,
+                                Some(PlannedEvent::KeyUp { .. } | PlannedEvent::KeyDown { .. })
+                            ) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
                         }
                         PlannedEvent::KeyUp { key } => {
                             let sym = canonical_keysym(key)
@@ -494,6 +578,119 @@ mod xtest_impl {
                 "xtest"
             })
         }
+
+        fn open(
+            &mut self,
+            target_app: &str,
+            mode: Mode,
+            bound: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            if matches!(mode, Mode::DryRun | Mode::Guide) {
+                return Err(format!("{} mode never opens apps", mode.as_str()));
+            }
+            let query = target_app.trim();
+            if query.is_empty() {
+                return Err("open needs a non-empty app name".into());
+            }
+
+            // 1. Focus an existing managed window (including minimized ones) via EWMH.
+            let wins = self.desktop.windows()?;
+            if let Some(w) = crate::wm::match_window(
+                &wins,
+                self.desktop.own_windows(),
+                query,
+                bound,
+                &crate::wm::proc_name,
+            ) {
+                let _guard = self.guard.begin();
+                self.desktop.activate_window(w.props.id)?;
+                thread::sleep(Duration::from_millis(150));
+                return Ok("x11-activate");
+            }
+
+            if bound.is_some() {
+                return Err(format!(
+                    "private mode: cannot open '{query}' outside the shared app"
+                ));
+            }
+
+            // 2. Launch a URL or installed desktop application.
+            launch_desktop_app(query)
+        }
+    }
+
+    fn launch_desktop_app(query: &str) -> Result<&'static str, String> {
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        if query.starts_with("http://") || query.starts_with("https://") {
+            Command::new("xdg-open")
+                .arg(query)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
+            thread::sleep(Duration::from_millis(200));
+            return Ok("x11-launch");
+        }
+
+        let mut dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("/usr/local/share/applications"),
+            PathBuf::from("/var/lib/snapd/desktop/applications"),
+            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/share/applications"));
+        }
+
+        let mut best: Option<(u8, String, PathBuf)> = None;
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let stem = file_name.trim_end_matches(".desktop");
+                let Ok(contents) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let score = score_desktop_entry(stem, &contents, query);
+                if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                    best = Some((score, file_name.to_string(), path));
+                }
+            }
+        }
+
+        let Some((_, desktop_id, path)) = best else {
+            return Err(format!("no running window or desktop app matched '{query}'"));
+        };
+
+        let launched = Command::new("gtk-launch")
+            .arg(&desktop_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("gio")
+                    .args(["launch", &path.to_string_lossy()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+            .map_err(|e| format!("failed to launch '{desktop_id}': {e}"))?;
+        let _ = launched;
+        thread::sleep(Duration::from_millis(250));
+        Ok("x11-launch")
     }
 }
 
@@ -545,5 +742,17 @@ mod tests {
         assert_eq!(scroll_buttons(1, -1), vec![5, 6]);
         assert_eq!(scroll_buttons(-2, 0), vec![7, 7]);
         assert_eq!(scroll_buttons(0, 10_000).len(), MAX_SCROLL_NOTCHES);
+    }
+
+    #[test]
+    fn scores_desktop_entries_for_open_launch() {
+        let feishu = "[Desktop Entry]\nType=Application\nName=Feishu\nName[zh_CN]=飞书\nStartupWMClass=Bytedance-feishu\n";
+        assert_eq!(score_desktop_entry("bytedance-feishu", feishu, "Feishu"), 4);
+        assert_eq!(score_desktop_entry("bytedance-feishu", feishu, "飞书"), 4);
+        assert_eq!(score_desktop_entry("bytedance-feishu", feishu, "bytedance-feishu"), 4);
+        assert_eq!(score_desktop_entry("bytedance-feishu", feishu, "Firefox"), 0);
+
+        let hidden = "[Desktop Entry]\nType=Application\nName=Feishu\nNoDisplay=true\n";
+        assert_eq!(score_desktop_entry("bytedance-feishu", hidden, "Feishu"), 0);
     }
 }
